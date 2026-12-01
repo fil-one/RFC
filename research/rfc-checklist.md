@@ -95,8 +95,8 @@ Set aside:
 
 ## Accounting
 
-- [ ] How stored data is recorded: with parity bytes or without.
-- [ ] How egress is recorded: with parity bytes or without.
+- [x] How stored data is recorded: without parity bytes. Ingot counts logical stored data and reports it with `/s3/usage/report`. Decided on 1 December 2026.
+- [x] How egress is recorded: without parity bytes. Decoded egress, the bytes served to the S3 client, is reported through `/s3/usage/report`. Decided on 1 December 2026.
 
 ## Write path
 

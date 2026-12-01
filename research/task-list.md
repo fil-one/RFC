@@ -10,7 +10,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 - Delete path: call `/stripe/remove` wherever a body is retired today (version delete, overwrite, abort, bucket delete).
 - Ship catalog CAR segments and their index blobs as stripes.
 - When a node cannot be reached, retry `/stripe/add` excluding that node.
-- Count stored data and egress, per the accounting decision still open in the checklist.
+- Count logical stored data, without parity, and report it with `/s3/usage/report`, which already carries decoded egress. Coded writes and reads must keep counting logical bytes, never piece bytes.
 - *Later:* very small objects stored in the catalog with identity digests.
 
 ## sprue
