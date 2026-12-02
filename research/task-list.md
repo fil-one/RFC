@@ -12,7 +12,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 - Ship catalog CAR segments and their index blobs as plain blobs in the MVP, as today.
 - When a node cannot be reached, fail the S3 write so the S3 client retries.
 - Count logical stored bytes added and removed per space and hour, and report them with `/s3/usage/report`, which already carries decoded egress. Logical bytes are the S3 object size of every version, plus multipart parts from upload until they are replaced, left out at Complete or aborted, as AWS bills them. Count them for every bucket, whatever the scheme, never piece bytes.
-- *Later:* very small objects stored in the catalog with identity digests.
+- *Later:* very small objects stored in the catalog, in an inline extent arm.
 
 ## sprue
 
@@ -75,7 +75,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 - libforge: a copies arm of the stripe record, listing the same digest once per slot.
 - ingot: write blobs under 5 MiB with the copies scheme, sending the bytes to each of the c nodes, and read from any one copy.
 - ingot: ship catalog segments and their index blobs as copies, whatever their size.
-- sprue: place c copies in separate failure domains. Recording pieces against the stripe already lets one digest sit at several nodes.
+- sprue: place 3 copies in separate enclosures. Recording pieces against the stripe already lets one digest sit at several nodes.
 - forge-perf: compare small-object throughput with the MVP's coded small blobs.
 
 ## For the repair RFC
@@ -85,5 +85,5 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 
 ## Not needed for the MVP
 
-- indexing-service. Ingot reads through its own location table. *Later:* the stripe record in the index, and identity digests.
+- indexing-service. Ingot reads through its own location table. *Later:* the stripe record in the index.
 - guppy. *Later:* a client of the shared coding library.
