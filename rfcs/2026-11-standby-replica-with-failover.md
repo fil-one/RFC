@@ -503,10 +503,11 @@ the returned machine is back in sync and its readiness check passes.
 - **The leader, unplanned.** A reboot outlasts the 30-second lease, so Patroni fails over as for a
   lost leader. A break shorter than the lease moves nothing. When the old leader returns, its
   Patroni finds B holding the lock and starts Postgres as a replica, and the role agent starts
-  nothing. Its timeline has diverged from B's, and it rejoins through the rewind settings proposed
-  under [Phase 2 details](#phase-2-details). Its OpenBao rejoins the cluster with its old Raft data.
-  We measured only the two-member case, in which the returning member took the leadership back (see
-  [Measurements](#measurements)), and expect the two other voters to prevent that with three.
+  nothing. Its timeline has diverged from B's, and it rejoins as described under [Rejoining the old
+  leader in Phase 2](#rejoining-the-old-leader-in-phase-2). Its OpenBao rejoins the cluster with its
+  old Raft data. We measured only the two-member case, in which the returning member took the
+  leadership back (see [Measurements](#measurements)), and expect the two other voters to prevent
+  that with three.
 - **The leader while the standby is out of sync.** Patroni promotes no stale standby, and S3 stays
   down. When the old leader returns, Patroni promotes it again by itself.
 - **The leader, planned.** The operator's script puts the old leader's role agent on hold, stops the
@@ -918,6 +919,43 @@ Patroni also manages synchronous replication and arms a watchdog.
   machines. A hardware watchdog, from the chipset or the management controller, would also cover a
   hung kernel (see [The management controller](#the-management-controller)).
 
+#### Rejoining the old leader in Phase 2
+
+After an unplanned failover the old leader's timeline has diverged from the new leader's, and its
+Postgres cannot follow until it is rewound or rebuilt. We propose to enable two Patroni settings,
+both off by default:
+
+- [`use_pg_rewind`](https://patroni.readthedocs.io/en/latest/yaml_configuration.html). On its first
+  start after the fence, the old leader runs crash recovery and rewinds to the new leader's timeline
+  with pg_rewind, which copies only the blocks changed since the split.
+- `remove_data_directory_on_rewind_failure`. When a rewind against a healthy leader fails, Patroni
+  empties the data directory and rebuilds the old leader from the new one with `pg_basebackup`, and
+  we alert on it. PostgreSQL considers a data directory left by a failed rewind unrecoverable, so
+  waiting for an operator gains nothing and leaves the new leader longer without a synchronous
+  standby. On IST-1 the rebuild copies about 10 GiB over the private link.
+
+pg_rewind needs three things:
+
+- **Data checksums or `wal_log_hints`.** IST-1's cluster has data checksums on, and Patroni starts
+  Postgres with `wal_log_hints` on by default.
+- **A rewind role** with the four function grants listed in the [pg_rewind
+  documentation](https://www.postgresql.org/docs/18/app-pgrewind.html), allowed a normal connection
+  from the peer. Patroni creates the role only when it initialises a cluster, so for a site moved
+  from Phase 1 we create it by hand.
+- **The old leader's own WAL** back to the last checkpoint before the split. A checkpoint during the
+  30-second lease can already have recycled it, and the appliance cannot read the WAL archive. IST-1
+  writes about 10 GiB of WAL a day on average. Two readings put a busy period, such as an import, at
+  an estimated 1.5 to 6 MiB/s, when the rewind can need about 0.7 GiB. We propose a `wal_keep_size`
+  of 2 GB on both machines.
+
+The rewind discards what the old leader wrote after the split. Synchronous mode promotes no standby
+that lacks a commit the old leader acknowledged, so after an automatic failover that is work no
+client saw committed. One exception is a transaction whose wait for the standby was cancelled, which
+becomes visible to other sessions without being replicated. We ask the Ingot and Piri teams whether
+such a row can be followed by an action on another service. A failover that an operator forces to a
+standby out of sync does discard commits, and its runbook snapshots the old leader's
+`control/postgres` dataset before its Patroni starts. None of this has been run.
+
 #### The entry point in Phase 2
 
 Phase 2 requires the virtual IP, because a DNS change cannot meet the 2-minute target. Which program
@@ -951,9 +989,9 @@ systemd kills a hung agent without waiting out the default stop timeout of 90 se
   [`fence_ipmilan`](https://github.com/ClusterLabs/fence-agents/blob/v4.17.0/agents/ipmilan/fence_ipmilan.py)
   agent. Once the power state reads off, the agent starts the apps without waiting out the delay,
   and then powers the old leader on again. The old leader returns as the standby once its Postgres
-  has rejoined B's timeline, which needs the rewind settings proposed under [Phase 2
-  details](#phase-2-details). If the controller has not confirmed by the end of the 35 seconds, the
-  apps start as above. An old leader whose Patroni answers is not powered off.
+  has rejoined B's timeline, as described under [Rejoining the old leader in Phase
+  2](#rejoining-the-old-leader-in-phase-2). If the controller has not confirmed by the end of the 35
+  seconds, the apps start as above. An old leader whose Patroni answers is not powered off.
 - **Planned switchover.** The operator's script first puts the old leader's agent on hold. A held
   agent starts nothing, so it does not restart the apps the script then stops, and it still kills
   them on a 503 as above. The agent keeps the hold on disk, so the hold survives a restart of the
@@ -1352,13 +1390,7 @@ IST-1](#the-virtual-ip-on-ist-1)). The others are open.
   that a restart does not fence again, how the step meets the switchover script, and how the script
   puts an agent on hold. The fence agent also passes the controller's password to `ipmitool` on the
   command line, where other local users can read it, and we need a way around that.
-- How the old leader's Postgres rejoins after an unplanned failover. Patroni's
-  [`use_pg_rewind`](https://patroni.readthedocs.io/en/latest/yaml_configuration.html) rewinds it to
-  the new leader's timeline and needs data checksums or `wal_log_hints`.
-  `remove_data_directory_on_rewind_failure` rebuilds it when the rewind fails. Both are off by
-  default, and without them the old leader needs `patronictl reinit`. We propose to enable both.
-  IST-1 runs Postgres 18, whose `initdb` turns data checksums on by default. We still have to
-  confirm them on the host with `SHOW data_checksums`.
+
 - Whether to enable Patroni's [failsafe
   mode](https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html). It keeps the primary
   running when etcd loses its quorum, as long as the primary reaches the other Patroni member
@@ -1368,7 +1400,8 @@ IST-1](#the-virtual-ip-on-ist-1)). The others are open.
   measure, for each failure in the table, how long the old leader's last action precedes the new
   leader's first. The same test covers a partition between A and B while both reach the witness,
   including OpenBao's behaviour in it, the commit stall when a standby loses power, a witness with a
-  stalling disk, and an old leader whose OpenBao rejoins three voters with its old Raft data.
+  stalling disk, an old leader whose OpenBao rejoins three voters with its old Raft data, and an old
+  leader that rewinds after a fence during a write load.
 
 #### Hardware signals and automatic switchover
 
