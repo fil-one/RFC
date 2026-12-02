@@ -958,11 +958,13 @@ backend, and the operations runbook warns against cancelling or terminating one 
 Ingot flushes egress counts with a deadline of 5 seconds, so during a replication stall Ingot can
 report egress to Hilt that a rewind then removes from Postgres. A write returns only once the
 standby holds every earlier commit, so a task that commits a claim before it reads never acts on
-such a row. Ingot's task handlers and Piri's Curio tasks start with such a claim. Piri's removal
-sweep and IPNI publish task read rows committed after their claim, so they will commit a write
-before they delete blob bytes or announce an advert. A failover that an operator forces to a standby
-out of sync does discard commits, and its runbook snapshots the old leader's `control/postgres`
-dataset before its Patroni starts. None of this has been run.
+such a row. Ingot's task handlers and Piri's Curio tasks start with such a claim. Piri's IPNI
+publish task reads only rows stamped in the transaction that created it. Piri's removal sweep, its
+reaper of discarded uploads and its upload handler delete blob bytes after reading rows that no
+claim covers, so each commits a write first
+([fil-forge/piri#271](https://github.com/fil-forge/piri/pull/271)). A failover that an operator
+forces to a standby out of sync does discard commits, and its runbook snapshots the old leader's
+`control/postgres` dataset before its Patroni starts. None of this has been run.
 
 #### The entry point in Phase 2
 
