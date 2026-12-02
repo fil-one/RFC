@@ -203,7 +203,7 @@ The table estimates data loss and recovery time for each scenario.
 | Silent data corruption due to bugs | None                                                    | No downtime, the repair can take days               |
 | Bug or operator deletes data       | Blobs on S3 nodes, same-day blobs on storage arrays     | Hours                                               |
 | One drive fails                    | None                                                    | No downtime                                         |
-| Machine lost                       | None                                                    | Days to replace hardware, hours to rebuild the host |
+| Machine lost                       | None                                                    | Minutes, after a failover to the second machine     |
 | Both machines lost                 | The archive lag (see [Postgres](#postgres))             | Days to replace hardware, hours to rebuild the host |
 | Unclean shutdown                   | None                                                    | Minutes                                             |
 | Disk full                          | None                                                    | Hours                                               |
@@ -281,9 +281,9 @@ One of the hard-drives dies. There are two scenarios:
    case of a two-drive RAID in a single physical machine where an
    electricity-related problem "fries" everything in the box.
 
-   If the NVMe pool holding the control-plane volume is lost, we can restore
-   Postgres from the standby instance, restore OpenBao from its latest snapshot,
-   and let Ingot rebuild its unshipped segments from `ingot.catalog_journal`.
+   If the NVMe pool holding the control-plane volume is lost, we fail over to
+   the second machine, as after [machine loss](#machine-loss), and Ingot
+   rebuilds its unshipped segments from `ingot.catalog_journal`.
 
    Losing Piri's storage volume is the same as losing the datacenter (see
    [Appliance datacenter is destroyed](#appliance-datacenter-is-destroyed)
@@ -293,21 +293,25 @@ One of the hard-drives dies. There are two scenarios:
 
 The machine running the appliance dies.
 
-A synchronous Postgres standby runs on a second machine, so we are not losing
-any acknowledged writes. We rebuild the appliance on new hardware: move the
-storage array to the new host, copy the database from the standby, restore
-OpenBao from its snapshot and mint new local tokens (see [Loss-tolerant
-Data](#loss-tolerant-data)), point DNS at the new host, and redeploy Ingot and
-Piri.
+The second machine runs a standby of the whole appliance, and we fail over to
+it, as the [standby replica RFC](./2026-11-standby-replica-with-failover.md)
+describes. Its synchronous Postgres standby holds every acknowledged write. We
+then replace the lost machine and set it up as the new standby.
 
 When the standby has been unavailable for a set time, the primary falls back to
-asynchronous replication and alerts. If the host dies inside that window, the
-new host copies the database from the standby and then replays the WAL archive
-past the standby’s position, decrypting the segments with the region’s private
-key from central OpenBao. We lose the writes that reached neither the standby
-nor the archive: up to 60 seconds plus upload time while archiving works. If
-both machines are lost, we restore Postgres from the WAL archive, which trails
-by the same amount and rewinds Piri by that much.
+asynchronous replication and alerts. If the host dies inside that window, an
+operator chooses between promoting the standby at once and first replaying the
+WAL archive past the standby’s position, decrypting the segments with the
+region’s private key from central OpenBao. The replay loses the writes that
+reached neither the standby nor the archive: up to 60 seconds plus upload time
+while archiving works.
+
+If both machines are lost, we rebuild the appliance on new hardware: move the
+storage array to the new host, restore Postgres from the WAL archive, restore
+OpenBao from its snapshot and mint new local tokens (see [Loss-tolerant
+Data](#loss-tolerant-data)), move the entry point to the new host, and redeploy
+Ingot and Piri. The archive trails by the same amount and rewinds Piri by that
+much.
 
 Either restore from the archive rewinds the database, and the rewind needs
 manual repair:
@@ -368,15 +372,15 @@ or backups.
 We can recover metadata and keys. Backups go to a target where no credential on
 the appliance can delete or overwrite them within the retention window, and only
 central can read them (see [Backup target](#backup-target)).
-We rebuild the appliance on a clean host, as after machine loss, and rotate
-the secrets it held. We repair a malicious write the same way as a bug, from a
-scratch cluster, and copy a dropped database back from one. After a wiped data
-directory, we restore up to just before the wipe. If the attacker stopped WAL
-archiving first, we lose the writes that never reached the archive, the same as
-when both machines are lost.
+We rebuild the appliance on a clean host, as after losing both machines, and
+rotate the secrets it held. We repair a malicious write the same way as a bug,
+from a scratch cluster, and copy a dropped database back from one. After a wiped
+data directory, we restore up to just before the wipe. If the attacker stopped
+WAL archiving first, we lose the writes that never reached the archive, the same
+as when both machines are lost.
 
-The second machine holds a live copy of the database, wallet keys included, so
-it needs the same protection as the appliance.
+The second machine holds a live copy of the database, wallet keys included,
+and of OpenBao's store, so it needs the same protection as the appliance.
 
 We cannot recover blobs the attacker deletes. Each blob is the only copy, and
 root can destroy the 35-day undo window (see [Open questions](#open-questions)).
@@ -404,8 +408,10 @@ store.
 
 We move an appliance to new hardware.
 
-This will follow the same runbook as host
-loss, run on purpose, and it doubles as the drill for the standby path.
+We replace one machine at a time. A planned switchover moves the active role
+off the machine we replace (see the [standby replica
+RFC](./2026-11-standby-replica-with-failover.md)), and the new machine joins as
+the standby. The switchover doubles as the drill for the standby path.
 
 A separate drill restores Postgres from the base backups and the WAL archive.
 Recovery from losing both machines depends on that path.
@@ -499,18 +505,17 @@ filesystem.
 
 #### Second machine
 
-We need another machine to run the synchronous Postgres standby instance.
+The second machine runs a standby of the whole appliance, as the [standby
+replica RFC](./2026-11-standby-replica-with-failover.md) describes. It is sized
+the same as the first machine, because after a failover it serves traffic.
 
-It needs disk that's large enough to hold the whole Postgres cluster, but ZFS
-and filesystem snapshots are not required.
+It sits at the same site and on the same LAN as the first machine, because a
+standby that takes over needs LAN reach to the blob store.
 
-This second machine can potentially run at a different site, or even in AWS on
-EC2. At another site, every commit waits for the network round trip to the
-standby.
-
-The standby holds a live copy of the whole cluster, including `curio.eth_keys`
-and the plaintext catalog, so the second machine needs the same access controls
-and encryption at rest as the [Postgres backups](#postgres).
+The standby holds a live copy of the whole Postgres cluster, including
+`curio.eth_keys` and the plaintext catalog, and of OpenBao's store, so the
+second machine needs the same access controls and encryption at rest as the
+first.
 
 ## Backup & restore
 
@@ -576,9 +581,9 @@ Retention is 35 days, the same window infra-central uses in production.
   more while uploads fail.
 
 - **Restore.**
-  - Host loss: copy the database from the standby to the new host. If the
-    primary was running in asynchronous mode when it died, replay the archive
-    past the standby’s position.
+  - Host loss: promote the standby on the second machine. If the primary was
+    running in asynchronous mode when it died, an operator may first replay the
+    archive past the standby’s position.
   - Both machines lost: restore the latest base backup and replay the archive to its end.
   - Forensics and drills: restore to any point in the last 35 days into a scratch cluster.
 
@@ -688,10 +693,10 @@ Without these, a scenario in the table above can lose data.
 - [FIL-1598](https://linear.app/filecoin-foundation/issue/FIL-1598),
   [FIL-1600](https://linear.app/filecoin-foundation/issue/FIL-1600) and
   [FIL-1602](https://linear.app/filecoin-foundation/issue/FIL-1602): a second
-  machine for each appliance, at the same site or elsewhere, and the
+  machine for each appliance, at the same site and on the same LAN, and the
   synchronous standby on it, replicating over an authenticated, encrypted
   connection. The second machine has the same access controls and encryption
-  at rest as the backups.
+  at rest as the first.
 
 - [FIL-807](https://linear.app/filecoin-foundation/issue/FIL-807) and
   [FIL-1599](https://linear.app/filecoin-foundation/issue/FIL-1599): continuous
@@ -890,8 +895,8 @@ _This section was written by Claude. I am sorry. 🙈_
 - **Amazon RDS or Aurora as the standby.** Neither accepts physical replication
   from an external server
   ([AWS](https://aws.amazon.com/blogs/database/best-practices-for-migrating-postgresql-databases-to-amazon-rds-and-amazon-aurora/)),
-  so the new host could not copy the database from either. Postgres on EC2 can run
-  the standby.
+  so the new host could not copy the database from either. A standby also needs
+  LAN reach to the blob store to take over.
 - **One Postgres cluster for Ingot and one for the Piris.** Each could be
   restored to a different point. Production never chooses an earlier restore
   point, so one cluster is enough, and a scratch cluster serves forensics.
