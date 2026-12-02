@@ -4,12 +4,12 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 
 ## ingot
 
-- Write path: cut each part or PutObject body into chunks and encode them with the shared coding library. Call `/stripe/add`, stream the n pieces, conclude the n `/http/put` receipts, and record S in the manifest.
+- Write path: cut each part or PutObject body into chunks and encode them with the shared coding library. Call `/stripe/add`, stream the n pieces, conclude the n `/http/put` receipts, wait for the n `/blob/accept` receipts, compute S from the piece digests, and record S in the manifest.
 - Catalog entry for a stripe, possibly a new arm of the blob extent union (for example `/stripeextent/0`) next to `/blobextent/0`. This would answer how a catalog entry tells a stripe from a blob.
 - Read path: fetch and check the stripe record, map the byte range onto pieces, fetch from up to k pieces, decode when a piece is missing, and check each piece.
 - Delete path: call `/stripe/remove` wherever a body is retired today (version delete, overwrite, abort, bucket delete).
 - Ship catalog CAR segments and their index blobs as stripes.
-- When a node cannot be reached, retry `/stripe/add` excluding that node.
+- When a node cannot be reached, fail the S3 write so the S3 client retries.
 - Count logical stored data, without parity, and report it with `/s3/usage/report`, which already carries decoded egress. Coded writes and reads must keep counting logical bytes, never piece bytes.
 - *Later:* very small objects stored in the catalog with identity digests.
 
@@ -17,18 +17,20 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 
 - `/stripe/add`:
   - place n digest-less allocations across separate enclosures
-  - derive each slot's put key from the slot number and the task hash
+  - derive one put key for the stripe from the `/stripe/add` task link, as in the trailer hash RFC
   - collect the concluded receipts
-  - once all n pieces are accepted, encode the stripe record, store it and return S
+  - once all n pieces are accepted, encode the stripe record and store it
+- Time out incomplete stripes and remove their accepted pieces.
 - `/stripe/remove`: remove the stripe record and every piece.
-- Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe.
+- Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe. When a put's allocation has a `/stripe/add` cause, record the accepted piece against the pending stripe and do not list it in the space.
 - Store stripe records and placement. Where they live is open in the checklist.
-- Store each node's site and enclosure, and use them when placing. Accept an exclusion list of unreachable nodes and check each node before excluding it.
+- Store each node's site and enclosure, and use them when placing.
 - *Later:* repair, balancing and proactive checks of pieces.
 
 ## libforge
 
 - Capability definitions for `/stripe/add` and `/stripe/remove`.
+- Logical stored bytes in the `/s3/usage/report` arguments.
 - The stripe record type: a keyed union with one arm per scheme, generated with cbor-gen, decoded through a wrapper that fails on unknown keys.
 - Possibly the coding library, or a new repo: streaming interleaved encode, range-read planning, degraded decode, and the cell size rule.
 
@@ -46,7 +48,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 
 ## hilt
 
-- Grants for `/stripe/add` and `/stripe/remove`, and the S3 actions that need them. PutObject and UploadPart need both, since an overwrite retires a body.
+- Add `/stripe/add` beside `/blob/add` in the catalog write grants, and `/stripe/remove` beside `/blob/remove` everywhere it is granted, cleanup delegations included. Keep the blob commands.
 
 ## smelt
 
@@ -67,6 +69,13 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 ## ucan-protocol-specs
 
 - `/stripe/add`, `/stripe/remove` and the stripe record, once the implementation has landed.
+
+## Fast follow: copies for blobs under 8 MiB
+
+- libforge: a copies arm of the stripe record, listing the same digest once per slot.
+- ingot: write blobs under 8 MiB with the copies scheme, sending the bytes to each of the c nodes, and read from any one copy.
+- sprue: place c copies in separate enclosures, and accept the same digest at several nodes in one space.
+- forge-perf: compare small-object throughput with the MVP's coded small blobs.
 
 ## Not needed for the MVP
 
