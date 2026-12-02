@@ -4,12 +4,14 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 
 ## ingot
 
-- Write path: cut each part or PutObject body into chunks and encode them with the shared coding library. Call `/stripe/add`, stream the n pieces, conclude the n `/http/put` receipts, wait for the n `/blob/accept` receipts, compute S from the piece digests, and record S in the manifest.
+- Write path: cut each part or PutObject body into chunks of k × `max_blob_size` and encode them with the shared coding library. Call `/stripe/add`, stream the n pieces, conclude the n `/http/put` receipts, wait for the n `/blob/accept` receipts, compute S from the piece digests, and record S in the manifest.
 - Catalog entry for a stripe: a new arm of the blob extent union, `/stripeextent/0`, next to `/blobextent/0`.
+- Encrypt each stripe chunk as a blob today and code the whole envelope. Key the encryption parameters row by S and the location rows by piece digest, and delete the row for S when the stripe is removed.
 - Store each stripe record as a block in the catalog blockstore, linked from the stripe extent by S, so it ships with the catalog segments.
 - Read path: load the stripe record from the catalog blockstore, map the byte range onto pieces, fetch from up to k pieces, decode when a piece is missing, and check each piece.
 - Delete path: call `/stripe/remove` wherever a body is retired today (version delete, overwrite, abort, bucket delete).
 - Ship catalog CAR segments and their index blobs as plain blobs in the MVP, as today.
+- A scheme setting: when set, every new write in the region is coded; when unset, writes stay plain blobs.
 - When a node cannot be reached, fail the S3 write so the S3 client retries.
 - Count logical stored bytes added and removed per space and hour, and report them with `/s3/usage/report`, which already carries decoded egress. Logical bytes are the S3 object size of every version, plus multipart parts from upload until they are replaced, left out at Complete or aborted, as AWS bills them. Count them for every bucket, whatever the scheme, never piece bytes.
 - *Later:* very small objects stored in the catalog, in an inline extent arm.
@@ -17,16 +19,17 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 ## sprue
 
 - `/stripe/add`:
+  - validate the scheme and its parameters, the chunk size, the digest code and the space's policy, refusing what cannot be stored
   - place n digest-less allocations across separate enclosures
   - derive one put key for the stripe from the `/stripe/add` task link, as in the trailer hash RFC
   - collect the concluded receipts
   - once all n pieces are accepted, encode the stripe record and store it
 - Time out incomplete stripes and remove their accepted pieces.
-- `/stripe/remove`: remove the stripe record and every piece.
+- `/stripe/remove`: remove the stripe record and release every piece. Idempotent and scoped to the space, with a final receipt.
 - Count references per space, node and digest across plain blobs and stripe pieces, so `/blob/remove` and `/stripe/remove` release a node's claim only when nothing else in the space refers to it.
 - Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe. When a put's allocation has a `/stripe/add` cause, record the accepted piece against the pending stripe and do not list it in the space.
 - Store stripe records and placement in new tables in sprue's Postgres, for repair. Ingot keeps its own copy of each record in its catalog, so the MVP needs no command to fetch records from sprue.
-- Store a failure domain path (region, site, enclosure, disk) on each routing policy candidate, and place a stripe's pieces across the level the tier needs. Refuse `/stripe/add` for a space with no policy.
+- Store a failure domain path (region, site, enclosure, disk) on each routing policy candidate, and place a stripe's pieces across the level the tier needs, at most m to a domain and evenly spread. Refuse `/stripe/add` for a space with no policy, or with fewer than ⌈n ÷ m⌉ domains (c for copies).
 
 ## libforge
 
@@ -56,7 +59,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 ## infra-nodes and infra-central
 
 - Configure the failure domain path of each deployed node in its provider's routing policy.
-- Configure the scheme in Ingot: RS 8+4 with a 1 MiB cell cap.
+- Configure the scheme in Ingot for regions that code: RS 8+4 with a 1 MiB cell cap. Regions without it stay on plain blobs.
 - Give sprue's Postgres the same replication and backups as the other infra-central databases, since it now holds stripe records.
 - Set the aggregation threshold once FIL-1656 is settled.
 

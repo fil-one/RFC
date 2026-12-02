@@ -43,7 +43,9 @@ nodes:          p1 ... p6, on six different nodes
 - **Two new commands, `/stripe/add` and `/stripe/remove`.** `/blob/add` and `/blob/remove` are left as they are, and plain blobs keep using them.
 
   ```
-  /stripe/add     scheme, chunk size, digest code, nonce
+  /stripe/add     scheme and its parameters, chunk size, digest code, nonce
+                    rs:     k, m, cell size
+                    copies: c
                   -> n allocations, n /http/put tasks, n /blob/accept tasks
 
   client streams the n pieces and concludes the n /http/put receipts
@@ -69,7 +71,7 @@ nodes:          p1 ... p6, on six different nodes
 - **The layout is interleaved.** All n pieces stream for the whole upload and the encoder holds one row of k + m cells. Contiguous pieces would hold parity until the last data byte.
 - **A failed piece upload fails the request.** The S3 client retries the PUT or the part. A write needs all n pieces accepted, and the client does no rebuilding or repair of its own. One slow or failed node out of n fails the write, which is acceptable while operators are trusted and close together.
 - **A client cannot remove a single piece.** Pieces are not the caller's blobs: they are not listed in the space and not counted one by one. A piece is removed only when its stripe is removed, or when repair or re-encoding replaces it. Degraded reads and repair are tested by an operator taking a piece or a node away, never by a client command.
-- **S changes if the chunk is re-encoded under another scheme.** A scheme change needs a catalog update per stripe or a redirect from the old S to the new one.
+- **S changes if the stripe chunk is re-encoded under another scheme.** Re-encoding writes a new stripe, updates the catalog and removes the old stripe: see [Coexistence and upgrades](#coexistence-and-upgrades).
 
 Open:
 
@@ -93,6 +95,20 @@ Open:
   - Deferred: replacing one slot's allocation within an add, which keeps the other uploads running when a node fails partway through. The replacement put names its new allocation, so it can be signed with the stripe's key. Add it only if failures partway through turn out to be common.
   - Alternative: over-allocation, as Storj does. The client encodes s extra parity pieces, uploads n + s, and keeps the first n to land. The stripe record lists the slots stored, so slot numbers can have gaps. Upload traffic grows from n/k to (n + s)/k times the chunk. The main cost is healthy reads. If a data piece fails and a spare takes its place, the stripe is written already degraded and every healthy read decodes until repair restores the data piece. Covering data slots too means sending a data piece to two nodes, which costs more. Cancelled allocations on the storage nodes have to expire or be cleaned up. Storj needs it because its nodes are untrusted, far apart and often slow. It becomes worth it for Forge as the network opens to more operators.
 - [x] Incomplete stripes. Decided on 2 December 2026: if some pieces are accepted and the rest never are, the stripe never completes. Pieces never accepted expire with their allocations. The upload service's pending-stripe row takes the latest allocation expiry, plus a short grace period for accepts in flight, as its deadline. At the deadline, if fewer than n pieces are accepted, the upload service removes the accepted pieces from their nodes, as `/stripe/remove` would, and deletes the row. This cleans up a client that fails partway through an upload. Removal uses the existing blob removal on the storage nodes and shares its limits, including removals that revert on chain until [FIL-1657](https://linear.app/filecoin-foundation/issue/FIL-1657) is fixed.
+- [x] How sprue learns the scheme's parameters. Decided on 2 December 2026: the `scheme` argument of `/stripe/add` carries every field of the record arm except the digests, so k, m and the cell size for `/stripe/rs/0`, and c for `/stripe/copies/0`. Sprue computes each piece's length from the chunk size, k and the cell size, allocates the n slots, and fills in the digests to make the record once the pieces are accepted. Deriving the cell size at sprue from the cell size rule was considered: it would put the 1 MiB cap into the protocol, so changing it would need sprue and a new version. The rule stays with the client, and the record carries its result.
+- [x] What `/stripe/add` refuses. Decided on 2 December 2026:
+  - a scheme key sprue does not know
+  - k or m below 1, or n above 256, the limit for GF(2^8); c below 1 for copies
+  - a chunk size of 0, since a zero-byte object has no stripe
+  - a cell size below 1, or one whose largest piece would exceed piri's blob cap
+  - a digest code other than SHA-256
+  - a space with no routing policy, or too few failure domains (see [Placement](#placement))
+
+  Sprue does not enforce the cell size rule. It checks only that the pieces fit.
+- [x] What `/stripe/remove` does. Decided on 2 December 2026:
+  - It is scoped to the space and idempotent. Removing an S the space does not hold, or has already removed, succeeds with nothing to do, as piri's release does.
+  - Its receipt is final, as a `/blob/remove` receipt is: sprue has deleted the record and released each node's claim, subject to the reference count for shared digests. The nodes delete the bytes afterwards, as they do for blobs.
+  - It cannot remove an incomplete stripe. S does not exist until all n pieces are accepted, so a client has nothing to name, and the deadline cleanup for incomplete stripes is the only path. That is also why there is no `/stripe/abort`.
 - [x] A command to list a space's stripes. Not needed: the client finds every stripe through its catalog. Add one only if a job reconciling orphaned blobs and stripes needs it. Decided on 2 December 2026.
 - [x] The Hilt grants for `/stripe/add` and `/stripe/remove`. Decided on 2 December 2026: each joins its blob counterpart, and the blob commands stay, since data written as plain blobs must still be released and a space can hold both kinds.
   - `/stripe/add` joins `/blob/add` in the catalog write grants that every catalog-changing S3 action carries, because catalog shipments become stripes.
@@ -144,6 +160,16 @@ Set aside:
   - Considered: `/stripe/get` with sprue as the only store and an Ingot cache. It is the smaller design, but a read whose record is not cached fails while sprue is down, and a rebuilt catalog has to fetch every record again.
   - Catalog segments are stored as copies, which a reader can fetch by the segment's own digest without a stripe record. See [Metadata durability](#metadata-durability).
 - [x] Multipart: each part is coded alone, as one or more stripes. Decided on 2 December 2026. S3 parts are at least 5 MiB except the last, and blobs of 5 MiB and above are coded (see the copies fast follow below), so every part but the last is coded. This departs from the staged plan, which waits for a contiguous run of 64 to 256 MiB of parts and codes the run as one stripe, reusing the part blobs as data pieces. Runs are complicated: S3 clients upload parts out of order and can replace a part that has already been uploaded, so a run can change after it is coded. Complete also has to wait while the last run is coded and stored, which delays finishing the upload. Coding each part on its own avoids all of this, along with the plan's open questions about protecting parts while they wait and stopping a stalled upload. Reusing part blobs as pieces would need the contiguous layout and pieces named by digest, which `/stripe/add` and the interleaved layout rule out.
+- [x] What is coded. Decided on 2 December 2026: exactly the bytes Ingot would store as a blob today. Ingot encrypts each stripe chunk with FEE as it would a blob, with its own content key and envelope, and codes the whole envelope, header and ciphertext. The stripe record's chunk size is the envelope's length. The catalog keeps plaintext offsets, as today.
+  - Ingot keys its encryption parameters row by S for coded bodies, where it keys a blob by its digest (`blob_encryption_params` in Ingot's `docs/architecture.md`). A range read maps plaintext to an envelope offset through that row, as now, then maps the envelope offset onto pieces through the record. Removing a stripe deletes the row for S, so the crypto-shred works as it does for blobs.
+  - Ingot's location rows are keyed by piece digest, since pieces are what it fetches.
+  - Terminology: the RFC says "stripe chunk" for the unit coded into one stripe, and "encryption chunk" for the span each GCM tag covers, which FEE's protected header calls its chunk size.
+- [x] Chunk size. Decided on 2 December 2026: Ingot cuts each part or PutObject body into chunks of k × `max_blob_size`, just under 2 GiB of plaintext for RS 8+4. This is Ingot configuration, not protocol: each stripe record carries its own chunk's length, and another client may choose differently.
+  - Fewest blobs and records. A 5 GiB part becomes 3 stripes, 3 records and 36 pieces, where 256 MiB chunks would make 20, 20 and 240.
+  - Pieces of about 254 MiB are well above piri's aggregation threshold, so each is its own PDP piece and is removed in one on-chain step. Only the last chunk of a body and small objects are aggregated.
+  - `max_blob_size` sits just under piri's cap of 266,338,304 bytes, leaving room for the encryption envelope, so the ciphertext of a chunk divides into k pieces that each fit. If piri lifts its cap with streaming commP, `max_blob_size` rises and chunks grow with it.
+  - Memory is unchanged: the encoder holds one row of n cells, 12 MiB for RS 8+4, and Ingot spools each body to local disk before uploading it (Ingot `docs/architecture.md` section 7.1). A failed node fails the whole S3 request whatever the chunk size, so retries cost the same.
+  - Costs: repair rebuilds pieces of up to 254 MiB, at the same k bytes read per byte lost as any chunk size, and a chunk's n uploads stay open longer.
 - [x] Memory held while encoding one chunk. One row of k + m cells, set by the cell size.
 - [ ] Read cost of the interleaved layout. A read longer than one cell holds up to k fetches open at once and runs at the pace of the slowest node. Measure it against today's read path for the cell sizes under consideration. If the fan-out hurts, the contiguous layout under [Set aside](#protocol) is the fallback.
 - [ ] Cost of a degraded read. Every byte position decodes on its own, so a reader fetches only the piece offsets the range needs, from k surviving pieces, and decodes those. Rebuilding the missing bytes costs k times their size. Measuring the latency is still to do.
@@ -165,6 +191,9 @@ This RFC fixes what repair builds on. Placement and stripe records live in sprue
   - A node that moves is one `/routing/put` with its new path. Piri and the delegator do not change.
   - A stripe is placed within one policy, so a node's path only has to agree within each policy. A node in two policies may carry different paths, and sprue does not check across policies.
   - Coded writes require a routing policy. Hilt gives each bucket its provider's policy when it creates the bucket, and a provider without one leaves the bucket on default routing, where nodes have no paths. A provider that stores coded data must have a policy.
+- [x] The placement rule. Decided on 2 December 2026: at most m pieces of a stripe in any one failure domain at the tier's level, and no two pieces on the same node, so losing any one domain leaves at least k pieces. Sprue spreads pieces as evenly as the domains allow: for RS 8+4 at stage 2, at most 4 to an enclosure, and 3 to each of four enclosures when there are four, which leaves room for one more lost piece. Copies go in c different domains.
+  - If the space's policy has too few domains, `/stripe/add` fails: fewer than ⌈n ÷ m⌉ (three enclosures for RS 8+4), or fewer than c for copies. Placing the stripe with less spread would store data that cannot survive the loss its tier promises, with nothing to show it. Failing shows the problem at once, and an operator fixes the policy.
+  - Smelt and small sites give each node its own enclosure in the policy, or use a smaller scheme.
 - [x] Record placement outside Ingot, so the network can check pieces and repair stripes without Ingot. Decided on 2 December 2026. The staged plan keeps placement in Ingot's Postgres, so the RFC has to say why it departs from that: repair has to work without Ingot.
   - Sprue is the system of record for placement. It chooses the nodes in `/stripe/add`, already holds the allocations, and keeps the stripe record, so repair finds everything it needs in one place.
   - Only sprue changes placement. Repair and balancing run through sprue, or through a service acting with its authority. Ingot never writes placement.
@@ -188,11 +217,14 @@ Repair is a separate RFC. The MVP repairs nothing, and nothing moves pieces unti
   - Sprue's Postgres needs the same replication and backups as the other databases run in infra-central. The RFC adds no protection of its own.
   - A record exists in one place only between the last accept and Ingot committing the manifest. A failure there leaks the stripe, as already accepted under [Protocol](#protocol).
 - [x] Protect the catalog block shipments. Decided on 2 December 2026: catalog segments and their index blobs are stored with the copies scheme, in the copies fast follow, and stay plain blobs in the MVP. Each copy holds the whole segment under its own digest, so the indexer's lookup from a block to a byte range inside a segment works unchanged, and reading a segment needs no stripe record. Coding segments would need the indexer to map blocks into stripes, and the record of a segment's stripe could not live in that segment. The cost: a full 64 MiB segment is stored at c times its size.
-  - Background: Ingot batches each bucket's new MST nodes and manifests into CAR segments and ships each one to piri as a blob, so the catalog can be recovered. Losing a segment can lose part of a bucket's namespace, which is as bad as losing data, so segments need the same protection as object bodies. A segment seals at 64 MiB or after 5 seconds, so most are small, which ties this to the minimum piece size and the small-data path. Catalog blocks are read by byte range inside a segment (`shard_inclusions` maps a block to its segment and range), so those reads go through the stripe range-read path, and blocks are small enough that most reads stay within one cell. The sharded-dag-index blob shipped with each segment for `/index/add` needs the same treatment.
+  - Background: Ingot batches each bucket's new MST nodes and manifests into CAR segments and ships each one to piri as a blob, so the catalog can be recovered. Losing a segment can lose part of a bucket's namespace, which is as bad as losing data, so segments need the same protection as object bodies. A segment seals at 64 MiB or after 5 seconds. Catalog blocks are read by byte range inside a segment (`shard_inclusions` maps a block to its segment and range), which copies serve unchanged. The sharded-dag-index blob shipped with each segment for `/index/add` is stored the same way.
 
 ## Coexistence and upgrades
 
 - [x] Whether plain blobs and erasure-coded data are both supported at once. Yes. Plain blobs stay on `/blob/add` and coded data uses `/stripe/add`.
+- [x] Which buckets are coded. Decided on 2 December 2026: a region either codes or does not, set by Ingot's scheme setting, as the staged plan has each region store data one way. With the setting, every new write in the region is coded, or stored as copies below 5 MiB once copies land. Without it, writes stay plain blobs as today. There is no per-bucket choice: the plan ties a bucket to its region's kind of storage, and S3 requests have no field to carry one.
+  - Ingot does not check routing policies. A coding region whose provider has no policy, or too few domains, has its first `/stripe/add` refused by sprue, and the write fails. That is an operator setup error.
+  - Existing ZFS regions stay plain. Turning coding on in an existing region would work, since old objects keep their blob extents and new ones get stripe extents, but it mixes both kinds in a bucket, which the plan rules out. Migrating existing data is a later question.
 - [x] Upgradability: a later move to a different coding technique should be possible. Decided on 2 December 2026. A new scheme is a new arm of the stripe record. New writes use the new scheme, and existing stripes stay readable as written.
   - Existing data is re-encoded only when its stripes must change, for example when a bucket moves to a tier that survives a site, or to replace small MVP stripes if compaction proves costly. Re-encoding writes a new stripe, updates the stripe extent in the catalog, and removes the old stripe. Future work, and nothing is needed for the MVP.
 
@@ -206,13 +238,13 @@ Repair is a separate RFC. The MVP repairs nothing, and nothing moves pieces unti
   | Codec output pinned per scheme | Decided: the record's version pins the field, matrix, layout and short-row rule. |
   | Descriptor can name existing blobs as pieces | Departed from: pieces are new, digest-less blobs, and the layout is interleaved. |
   | Failure domains as an ordered path | Decided: a path on each routing policy candidate, see [Placement](#placement). |
-  | Small-object approach and threshold | Decided: copies below 5 MiB as a fast follow. Inline objects are open. |
+  | Small-object approach and threshold | Decided: copies below 5 MiB as a fast follow. Inline objects are future work. |
   | Multipart run size | Departed from: each part is coded on its own. |
   | One piri per disk, or per enclosure | Out of scope: an operations choice the protocol works with either way. |
   | Off-chain detection of lost pieces | For the [repair RFC](#for-the-repair-rfc), under proactive checks. |
   | Location index across a region, and globally | Stages 3 and 4. Placement starts in sprue. |
   | KEK scope, and multi-site regions in Hilt | Stage 3, out of scope. |
-  | Durability target for each tier | Open, under the copies fast follow. |
+  | Durability target for each tier | For product to set before each tier is sold. |
   | Local bucket moving to Sovereign by re-encoding | Covered by upgradability. |
 
   - The RFC also departs from the plan in three places, and says why: the catalog changes, with a stripe extent where the plan left the catalog unchanged; the stripe record and placement live in sprue, where the plan kept them in Ingot's Postgres; and `/stripe/add` replaces the multi-blob add.
