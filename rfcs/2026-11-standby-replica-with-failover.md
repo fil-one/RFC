@@ -388,13 +388,14 @@ alive (ingot@4f00840).
 
 #### Recovery time
 
-S3 availability sets the targets: 15 minutes of procedure for the manual failover and under 2
-minutes for the automatic one. We measure both in drills.
+S3 availability sets the targets: under 15 minutes for the manual failover and under 2 minutes for
+the automatic one. We measure both in drills.
 
-The 15 minutes cover the operator's steps up to S3 serving again. They exclude the time to notice
-the loss and decide, and the time to fence the old machine. The fence takes seconds while the old
-machine's management controller answers. When it does not, the time depends on the [open
-question](#fencing-an-unresponsive-machine-in-phase-1) and can be the provider's response time.
+The 15 minutes run from the operator starting the failover to S3 serving again, and include the
+fence of the old machine. They exclude the time from the alert to the operator starting. The fence
+takes seconds while the old machine's management controller answers. When the controller is silent,
+the fence has no time bound until the [open question](#fencing-an-unresponsive-machine-in-phase-1)
+is settled, and the 15-minute target covers only a machine whose controller answers.
 
 ### Failure scenarios
 
@@ -502,16 +503,16 @@ the returned machine is back in sync and its readiness check passes.
 - **The leader, unplanned.** A reboot outlasts the 30-second lease, so Patroni fails over as for a
   lost leader. A break shorter than the lease moves nothing. When the old leader returns, its
   Patroni finds B holding the lock and starts Postgres as a replica, and the role agent starts
-  nothing. Its timeline has diverged from B's, and how it rejoins is [open](#phase-2-details). Its
-  OpenBao rejoins the cluster with its old Raft data. We measured only the two-member case, in which
-  the returning member took the leadership back (see [Measurements](#measurements)), and expect the
-  two other voters to prevent that with three.
+  nothing. Its timeline has diverged from B's, and it rejoins through the rewind settings proposed
+  under [Phase 2 details](#phase-2-details). Its OpenBao rejoins the cluster with its old Raft data.
+  We measured only the two-member case, in which the returning member took the leadership back (see
+  [Measurements](#measurements)), and expect the two other voters to prevent that with three.
 - **The leader while the standby is out of sync.** Patroni promotes no stale standby, and S3 stays
   down. When the old leader returns, Patroni promotes it again by itself.
-- **The leader, planned.** The operator's script stops the apps once Piri reports a safe moment,
-  asks Patroni for a switchover, and the old leader returns from maintenance as the standby. A
-  platform deploy that recreates the Postgres container on the leader also needs a switchover first
-  (see [Packaging Patroni](#packaging-patroni)).
+- **The leader, planned.** The operator's script puts the old leader's role agent on hold, stops the
+  apps once Piri reports a safe moment, asks Patroni for a switchover, and the old leader returns
+  from maintenance as the standby. A platform deploy that recreates the Postgres container on the
+  leader also needs a switchover first (see [Packaging Patroni](#packaging-patroni)).
 - **The witness.** Nothing moves while A and B are up. While the witness is down, losing A or B
   stops S3, as in the window before a replacement joins. Maintenance on the witness therefore waits
   until A and B are in sync.
@@ -652,6 +653,19 @@ B's OpenBao is a non-voter until a script promotes it.
   by the `openbao` user. A wrong id fails silently and leaves B a standby that cannot write. An
   unreadable file leaves B sealed. The script takes both values from a record checked while A was
   up, and verifies with `bao operator raft list-peers` that B is leader and voter afterwards.
+
+  The promoted B keeps only the writes it had received. A commits an OpenBao write with its own
+  vote, so a write A acknowledged just before it died can be missing on B, and OpenBao [warns that
+  this recovery can lose data](https://openbao.org/docs/concepts/integrated-storage/#quorum-lost).
+  Ingot's encrypt and decrypt calls write nothing to OpenBao's store, which is why they succeed on B
+  with no leader (see [Measurements](#measurements)). Piri does not call OpenBao. The writes we
+  found on a running site are token renewals, which reconcile repeats, and an operator's changes: a
+  secret, a token, or a new version of the region key that wraps Ingot's object keys. A lost key
+  version is the one that loses data, because objects wrapped under it have their rows on B and B
+  cannot unwrap them. An operator's change to OpenBao counts as done only once B shows it, and the
+  region key is rotated only while Ingot is stopped, with Ingot started again once B serves the new
+  version. Each rotation is then a planned S3 outage of a few minutes. Phase 2 has no such loss,
+  because a write commits on two of three voters.
 
 - **A planned switchover** uses `raft promote` for B, `step-down` on A and `raft demote` for A. The
   script waits until B is listed as a voter before the step-down. Otherwise A is still the only
@@ -795,14 +809,19 @@ describe what each does on its first start on B.
 
 #### Planned switchover
 
-1. Stop Ingot and Piri on A, once Piri reports that a restart will not cost a proof.
-2. Shut down Postgres on A cleanly, so B receives every WAL record, then promote B.
-3. Move OpenBao leadership with promote, step-down and demote.
-4. Move the virtual IP, or merge the DNS change.
-5. Start Piri and Ingot on B and enable the single-writer timers.
-6. Restart A's Postgres as a standby of B.
+1. Check that B is A's synchronous standby and is streaming. The script refuses the switchover
+   otherwise, because a clean shutdown [sends the remaining WAL only to standbys that are
+   connected](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION).
+2. Stop Ingot and Piri on A, once Piri reports that a restart will not cost a proof.
+3. Shut down Postgres on A cleanly. The script promotes B only once B's received WAL position
+   (`pg_last_wal_receive_lsn`) has reached A's shutdown checkpoint, which `pg_controldata` reports
+   on A. If B falls short, the script starts A's Postgres and apps again and stops.
+4. Move OpenBao leadership with promote, step-down and demote.
+5. Move the virtual IP, or merge the DNS change.
+6. Start Piri and Ingot on B and enable the single-writer timers.
+7. Restart A's Postgres as a standby of B.
 
-We have not rehearsed this sequence. Step 6 in particular may need a rebuild of A's Postgres from B.
+We have not rehearsed this sequence. Step 7 in particular may need a rebuild of A's Postgres from B.
 
 #### Rejoining the old active machine
 
@@ -913,7 +932,12 @@ with Pacemaker and with Patroni's callbacks (see [Alternatives in detail](#alter
 The role agent is a small host service on A and B. It asks the local Patroni [REST
 API](https://patroni.readthedocs.io/en/latest/rest_api.html) once a second whether this machine is
 the primary, and starts or stops Ingot and Piri to match. Every poll reads the current state, so a
-missed poll or a restarted agent corrects itself a second later.
+missed poll or a restarted agent corrects itself a second later. The agent runs as a systemd service
+with `Type=notify`, `WatchdogSec=5s` and `Restart=always`, and sends the watchdog keep-alive from
+its poll loop after each poll, so that systemd also restarts an agent that hangs without exiting.
+With a short
+[`TimeoutAbortSec=`](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutAbortSec=),
+systemd kills a hung agent without waiting out the default stop timeout of 90 seconds.
 
 - **Stop.** When `GET /primary` returns 503, or fails to answer three times in a row, the agent
   kills the app containers. If Docker does not confirm within 10 seconds that they are gone, the
@@ -926,12 +950,20 @@ missed poll or a restarted agent corrects itself a second later.
   its management controller, with the packaged
   [`fence_ipmilan`](https://github.com/ClusterLabs/fence-agents/blob/v4.17.0/agents/ipmilan/fence_ipmilan.py)
   agent. Once the power state reads off, the agent starts the apps without waiting out the delay,
-  and then powers the old leader on again so that it returns as the standby. If the controller has
-  not confirmed by the end of the 35 seconds, the apps start as above. An old leader whose Patroni
-  answers is not powered off.
-- **Planned switchover.** The operator's script stops the apps on the old leader, confirms that they
-  are gone and tells the new leader's agent so. The agent then starts the apps as soon as Postgres
-  is promoted, without the 35-second delay. It powers nothing off.
+  and then powers the old leader on again. The old leader returns as the standby once its Postgres
+  has rejoined B's timeline, which needs the rewind settings proposed under [Phase 2
+  details](#phase-2-details). If the controller has not confirmed by the end of the 35 seconds, the
+  apps start as above. An old leader whose Patroni answers is not powered off.
+- **Planned switchover.** The operator's script first puts the old leader's agent on hold. A held
+  agent starts nothing, so it does not restart the apps the script then stops, and it still kills
+  them on a 503 as above. The agent keeps the hold on disk, so the hold survives a restart of the
+  agent, and the hold expires at a time the script sets, in case the script dies. The script stops
+  the apps, confirms that they are gone, tells the new leader's agent so and asks Patroni for the
+  switchover. The new leader's agent then starts the apps as soon as Postgres is promoted, without
+  the 35-second delay. It powers nothing off. The confirmation carries the hold's expiry, so a
+  confirmation left from an aborted switchover cannot shorten a later failover. The hold ends when
+  the old leader's Patroni reports a replica, when the script ends without a switchover, or when it
+  expires.
 - **Restart policy.** The app containers change from `restart: unless-stopped` to `restart: "no"`.
   The agent is then the only thing that starts an app, and it restarts a crashed one after 5
   seconds.
@@ -949,7 +981,8 @@ Four things keep the apps from acting on both machines:
 3. The agent on the new leader waits 35 seconds before it starts anything, which is longer than that
    window.
 4. The agent skips the wait only when the old leader's controller has confirmed the power-off or, in
-   a planned switchover, the script has confirmed that the old leader's apps are gone.
+   a planned switchover, the script has put the old leader's agent on hold and confirmed that its
+   apps are gone.
 
 The 32 seconds come from reading Ingot at 4f00840 and Piri at a6ee009, and we have run none of this.
 The reading covered the calls that remove blobs and send chain transactions. It found three things
@@ -967,8 +1000,8 @@ Which component stops the apps depends on the failure:
 | It loses power                          | Nothing is left to stop. Its controller is silent, and the new leader waits out the delay                                         |
 | Patroni hangs                           | The watchdog resets the machine; the agent also kills once the lease has run out                                                  |
 | Docker hangs during a role change       | The kill times out and the agent reboots the machine                                                                              |
-| The agent hangs or dies                 | systemd restarts it within about 15 s, and it kills on its first poll                                                             |
-| Planned switchover                      | The operator's script stops the apps gracefully before it asks Patroni to switch                                                  |
+| The agent hangs or dies                 | systemd restarts it: the watchdog after 5 s without a keep-alive, `Restart=always` when it exits. It acts on its first poll       |
+| Planned switchover                      | The operator's script holds the old leader's agent and stops the apps before it asks Patroni to switch                            |
 
 A gap remains when the agent cannot kill the apps and the reboot fails too. The apps then stay up
 without a writable database until someone intervenes. The fence step does not close this gap,
@@ -1316,14 +1349,16 @@ IST-1](#the-virtual-ip-on-ist-1)). The others are open.
 - Whether an OpenBao snapshot can be taken on a machine whose OpenBao is a Raft standby. The
   snapshot follows the Postgres leader, and the OpenBao leader can be another machine.
 - The unspecified parts of the fence step: how the agent records the role change it has acted on, so
-  that a restart does not fence again, and how the step meets the switchover script. The fence agent
-  also passes the controller's password to `ipmitool` on the command line, where other local users
-  can read it, and we need a way around that.
+  that a restart does not fence again, how the step meets the switchover script, and how the script
+  puts an agent on hold. The fence agent also passes the controller's password to `ipmitool` on the
+  command line, where other local users can read it, and we need a way around that.
 - How the old leader's Postgres rejoins after an unplanned failover. Patroni's
   [`use_pg_rewind`](https://patroni.readthedocs.io/en/latest/yaml_configuration.html) rewinds it to
   the new leader's timeline and needs data checksums or `wal_log_hints`.
   `remove_data_directory_on_rewind_failure` rebuilds it when the rewind fails. Both are off by
-  default, and without them the old leader needs `patronictl reinit`.
+  default, and without them the old leader needs `patronictl reinit`. We propose to enable both.
+  IST-1 runs Postgres 18, whose `initdb` turns data checksums on by default. We still have to
+  confirm them on the host with `SHOW data_checksums`.
 - Whether to enable Patroni's [failsafe
   mode](https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html). It keeps the primary
   running when etcd loses its quorum, as long as the primary reaches the other Patroni member
@@ -1598,8 +1633,8 @@ Phase 1 is ready for IST-1 when these pass on staging:
 
 - A write load runs against Ingot while A is killed. After the failover, every write Ingot
   acknowledged is readable from B.
-- The unplanned failover restores S3 service within 15 minutes of procedure, following the runbook
-  and not counting the fence.
+- The unplanned failover restores S3 service within 15 minutes of the operator starting the runbook,
+  counting the fence of a machine whose controller answers.
 - A planned switchover loses no write and fails no read beyond the switch itself.
 - The fence command powers off a hung machine and a machine cut off from its network, and reports
   the power state it read back.
