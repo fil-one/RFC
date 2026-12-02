@@ -396,6 +396,214 @@ the loss and decide, and the time to fence the old machine. The fence takes seco
 machine's management controller answers. When it does not, the time depends on the [open
 question](#fencing-an-unresponsive-machine-in-phase-1) and can be the provider's response time.
 
+### Failure scenarios
+
+The times below are estimates, and none has been measured.
+
+In Phase 1 S3 is down for 9 to 18 minutes after the loss of the active machine: 3 to 5 minutes until
+the alert, 5 to 10 for the operator to connect and decide (see [Phase 1: the operator's
+decision](#phase-1-the-operators-decision)), and 1 to 3 for the failover scripts, which the operator
+runs in sequence while checking their progress and reports. Fencing A adds a few seconds while its
+controller answers. When the controller is silent, the time is
+[open](#fencing-an-unresponsive-machine-in-phase-1).
+
+In Phase 2 S3 is down for about 45 seconds while the old leader's controller answers and 70-75
+seconds when it is silent (see [The role agent](#the-role-agent)).
+
+#### One machine lost with its data
+
+The machine's drives are gone, or the whole machine is. It comes back only as new hardware.
+
+**Phase 1.**
+
+- **The active machine.** S3 is down until B serves. A machine whose data pool failed still answers
+  on its controller and often over SSH. The operator treats it as dead (see [What moves the
+  role](#what-moves-the-role)), powers it off and fails over. A machine destroyed with its board has
+  a silent controller, and the case falls to the [open
+  question](#fencing-an-unresponsive-machine-in-phase-1). No acknowledged write is lost when B was
+  in sync. When the fallback alert had fired, B lacks the writes committed since then, and the
+  operator chooses between promoting at once and replaying the WAL archive first (see [Promoting
+  Postgres](#promoting-postgres)).
+- **The standby.** S3 keeps serving from A. Commits stall for the watcher's set time, then A falls
+  back to asynchronous replication and alerts. From then on A holds the only copy of the writes not
+  yet in the archive, as a single machine does. The operator drops B's replication slot on A, so
+  that A stops keeping WAL for it, and removes B from OpenBao's Raft configuration with `bao
+  operator raft remove-peer`.
+- **The replacement** joins as the standby from empty disks, with the steps under [Rejoining the old
+  active machine](#rejoining-the-old-active-machine): its OpenBao joins as a non-voter and its
+  Postgres is built from the primary. It needs its own unseal token and token role from Central, and
+  each machine needs credentials for the other's controller. If it egresses from a new address,
+  everything Central binds to the address follows (see [Central changes](#central-changes)). It
+  obtains its own certificates through the active machine's forward.
+
+**Phase 2.**
+
+- **The leader.** Patroni fails over when the lease runs out, and S3 serves from B after 45 seconds,
+  or 70-75 seconds with a silent controller. etcd and OpenBao keep their quorum on B and the
+  witness. Patroni removes the lost member from its synchronous record, and B continues as a primary
+  without a standby.
+- **The standby.** Commits block until the primary sees that the standby is gone and Patroni's next
+  pass releases it, and then the primary continues alone. A machine that lost power closes no
+  connection, so the stall can last as long as Postgres's `wal_sender_timeout`, 60 seconds by
+  default. We have not measured it. etcd and OpenBao keep their quorum on A and the witness.
+- **The witness.** Nothing moves. etcd and OpenBao keep their quorum on A and B.
+- **The window until the replacement joins.** The site runs on two of three members. Losing either
+  of them ends etcd's quorum, Patroni demotes a leader that cannot renew its lease, and S3 stops
+  until a person intervenes. Phase 1 has no such dependency: its active machine serves alone once it
+  has lost the standby.
+- **The replacement** takes the lost member's place. etcd's documented order is to [remove the
+  failed member, then add the new
+  one](https://etcd.io/docs/v3.6/op-guide/runtime-configuration/#replace-a-failed-machine), which
+  starts with `initial-cluster-state` set to `existing`. OpenBao removes the lost node with
+  [`remove-peer`](https://openbao.org/docs/commands/operator/raft/#remove-peer), and the new machine
+  joins as a voter. A new A or B starts Patroni on an empty data directory, and Patroni [builds the
+  replica](https://patroni.readthedocs.io/en/latest/replica_bootstrap.html) with `pg_basebackup`
+  from the leader. The steps at Central and for the controllers are those of Phase 1.
+
+#### One machine down for a while
+
+The machine returns with its data: after a crash and a reboot, a power cut, or maintenance such as
+OS updates. We propose that maintenance takes one machine at a time and moves to the next only when
+the returned machine is back in sync and its readiness check passes.
+
+**Phase 1.**
+
+- **The standby.** S3 keeps serving. Commits stall for the watcher's set time and then continue in
+  asynchronous mode. We propose that the maintenance script switches the primary to asynchronous
+  mode before it stops B, which avoids the stall. When B returns, its Postgres streams the missed
+  WAL from its replication slot, and the watcher restores synchronous mode once B has caught up. A
+  standby that fell past `max_slot_wal_keep_size` is rebuilt from the primary or replays the
+  archive, as the disaster recovery RFC describes. OpenBao on B catches up from the leader by
+  itself. The readiness check reports whether B runs the same commit as A, and a deploy that ran
+  while B was down has to run on B as well. A machine that was off for more than 72 hours needs a
+  new unseal token from Central.
+- **The active machine, unplanned.** S3 is down until A returns or B takes over. An A that returns
+  before the promotion is still the primary: its containers start on boot, B streams again and no
+  write is lost. When the operator knows that A is rebooting, waiting can be shorter than the
+  failover. Once B is promoted, A must not come back as a second active machine. The operator
+  powered it off as part of the fence, and how it boots for the rebuild is part of the [open
+  question](#fencing-an-unresponsive-machine-in-phase-1).
+- **The active machine, planned.** The operator runs a [planned switchover](#planned-switchover) to
+  B first, which loses no write. A returns as the standby, and the roles stay swapped.
+
+**Phase 2.**
+
+- **The standby.** S3 keeps serving. A standby that shuts down cleanly tells the primary to release
+  it, so commits do not stall. One that crashes blocks commits until Patroni's next pass
+  ([replication modes](https://patroni.readthedocs.io/en/latest/replication_modes.html)). When it
+  returns, Patroni starts its Postgres as a replica, which catches up from its replication slot and
+  becomes the synchronous standby again. Its etcd member and OpenBao voter catch up by themselves.
+  Maintenance on the standby needs no switchover. While the standby is down, losing the witness
+  stops S3.
+- **The slot of a stopped standby.** Patroni keeps it for
+  [`member_slots_ttl`](https://patroni.readthedocs.io/en/latest/dynamic_configuration.html), 30
+  minutes by default. We propose to set it to cover the longest planned maintenance, within the WAL
+  the primary's disk can hold. A standby that was away longer is rebuilt with `patronictl reinit`.
+- **The leader, unplanned.** A reboot outlasts the 30-second lease, so Patroni fails over as for a
+  lost leader. A break shorter than the lease moves nothing. When the old leader returns, its
+  Patroni finds B holding the lock and starts Postgres as a replica, and the role agent starts
+  nothing. Its timeline has diverged from B's, and how it rejoins is [open](#phase-2-details). Its
+  OpenBao rejoins the cluster with its old Raft data. We measured only the two-member case, in which
+  the returning member took the leadership back (see [Measurements](#measurements)), and expect the
+  two other voters to prevent that with three.
+- **The leader while the standby is out of sync.** Patroni promotes no stale standby, and S3 stays
+  down. When the old leader returns, Patroni promotes it again by itself.
+- **The leader, planned.** The operator's script stops the apps once Piri reports a safe moment,
+  asks Patroni for a switchover, and the old leader returns from maintenance as the standby. A
+  platform deploy that recreates the Postgres container on the leader also needs a switchover first
+  (see [Packaging Patroni](#packaging-patroni)).
+- **The witness.** Nothing moves while A and B are up. While the witness is down, losing A or B
+  stops S3, as in the window before a replacement joins. Maintenance on the witness therefore waits
+  until A and B are in sync.
+
+#### A partition between the machines
+
+A and B lose the private link between them, and each keeps its own uplink.
+
+**Phase 1.** S3 keeps serving from A, and no role changes (see [the operator's
+decision](#phase-1-the-operators-decision)).
+
+- **Replication.** A falls back to asynchronous mode after the watcher's set time and alerts, and B
+  falls behind. If A is lost before the link returns, B is a stale standby, and the operator chooses
+  as described under [What moves the role](#what-moves-the-role).
+- **OpenBao on B** has no leader. It keeps serving transit operations and KV reads, and token
+  renewals fail. The repair has the 72 hours of the tokens' period before B's tokens expire.
+- **Certificates.** A cannot forward ACME challenges to B, so B's certificate renewals fail until
+  the link returns.
+- **Readiness.** B's readiness check fails, and its alert fires after an hour.
+- **The operator's view.** From B, A looks dead. When A's controller sits on a network that goes
+  through the same link, it does not answer from B either. The public endpoint and the management
+  path still show A serving, and the decision table therefore keeps B from being promoted.
+
+**Phase 2.** The witness adds three more shapes of the partition. Each takes the role where the etcd
+majority is.
+
+- **A cut off from B and the witness.** A cannot renew its lease, Patroni demotes it after about 20
+  seconds, and the role agent kills its apps. B and the witness hold the quorum, and B promotes. B's
+  fence step finds A's Patroni silent and powers A off when A's controller answers on a network B
+  still reaches. This is the first row of the table under [The role agent](#the-role-agent). The
+  program that holds the virtual IP has to release it on A when Patroni there stops reporting a
+  primary, or both machines answer ARP for the address.
+- **A and B cut off from each other, both reaching the witness.** etcd keeps its quorum through the
+  witness, and A keeps renewing its lease, so nothing fails over. B stops replicating, Patroni drops
+  it from the synchronous record after the same stall as for a lost standby, and A continues alone
+  with the same alerts as in Phase 1. B cannot take the lock while A holds it. This rests on two
+  points we have inferred and not tested: etcd's
+  [pre-vote](https://etcd.io/docs/v3.6/op-guide/configuration/#clustering), on by default, keeps a
+  member that lost the leader from forcing an election the others do not need, and Patroni on each
+  machine reaches etcd through the witness's member when its own cannot.
+- **B cut off from A and the witness.** A and the witness hold the quorum, and A continues alone.
+  B's Patroni cannot read etcd, the role agent treats that as not primary, and B starts nothing.
+- **The witness cut off.** A and B hold the quorum, and nothing changes. A second fault during the
+  partition behaves as with the witness down.
+
+#### Gray failure
+
+The machine is slow or degraded and still passes its health checks: a degraded pool, CPU throttled
+by heat, I/O stalls, memory errors the machine survives. Today none of these signals leaves the
+host, and Ingot's health check is static (see [Ingot changes](#ingot-changes)). The hardware signals
+under [New probes to build](#new-probes-to-build) catch faults of the hardware. We propose two more
+probes for slowness that has no hardware signal behind it: the outside probe records its latency as
+well as its result, and a Postgres write probe on a reserved connection measures commit latency,
+next to the kernel's I/O pressure.
+
+**A gray active machine.**
+
+- **Phase 1.** A fault of the hardware stays with the machine, and a planned switchover moves S3 off
+  it. [What moves the role](#what-moves-the-role) sets the deadlines: within a day for a degraded
+  pool, within the hour for a memory error or another hardware fault. Slowness that comes from the
+  load, a query or a release follows the role, because B runs the same images on the same data. When
+  no hardware signal explains the slowness, a planned switchover tells the two causes apart and
+  loses no write. Slowness that follows the role is repaired in place.
+- **Phase 2.** A slow leader still renews its lease, so Patroni does not act on slowness. A person
+  gets the same page and runs the same switchover as in Phase 1. A stall that keeps Patroni from
+  renewing the lease for 30 seconds ends as a failover: Patroni demotes the leader or the watchdog
+  resets it, and B takes over as for a lost leader. Whether a hardware signal should start a
+  switchover by itself is [open](#hardware-signals-and-automatic-switchover).
+
+**A gray standby.**
+
+- **A slow standby slows every write on the active machine**, because each commit waits for it. The
+  Phase 1 watcher drops to asynchronous mode only when the standby is gone. Patroni's documented
+  rule keeps a connected standby in its synchronous record, and we infer that it stays there however
+  slow it is. Its `maximum_lag_on_syncnode` can drop a lagging one, is off by default, and we have
+  not tested it with a single standby.
+- **Detection.** The write probe on the active machine shows the commit latency, and
+  `pg_stat_replication` shows the standby's lag. We propose an alert on each.
+- **Response.** We propose that the operator releases the standby from synchronous replication and
+  repairs it: in Phase 1 by switching the primary to asynchronous mode, in Phase 2 by setting
+  Patroni's `nosync` tag on the standby. The window in which a second fault loses writes opens, and
+  its alert fires as when the standby is missing.
+- **A degraded pool on the standby** fails its readiness check, and the alert fires after an hour.
+  The standby is repaired, and no role changes. In Phase 2 the role agent starts no switchover
+  toward it (see [Phase 2: guard rails](#phase-2-guard-rails)).
+
+**A gray witness.** etcd and OpenBao commit with two of three members, so a slow witness slows
+nothing while A and B answer. A witness whose disk stalls while it leads etcd slows every etcd
+write. If a lease renewal takes longer than Patroni's `retry_timeout`, 10 seconds by default,
+Patroni demotes a healthy leader. We propose alerts on etcd's disk sync time and on its leader
+changes. This is inferred from etcd's and Patroni's documentation and not tested.
+
 ### Phase 1 in detail
 
 #### One active role
@@ -785,8 +993,8 @@ details](#phase-2-details).
 With Patroni's default timings we estimate about 45 seconds from the loss of the leader to S3
 serving again while the old leader's controller answers: 30 for the lease, a few to promote, 3 to 5
 to power off and confirm, and a few for Piri and Ingot to come up. With a silent controller the
-35-second delay takes the place of the power-off, and we estimate 70 to 75 seconds. A leader that
-lost power has a silent controller.
+35-second delay takes the place of the power-off, and we estimate 70-75 seconds. A leader that lost
+power has a silent controller.
 
 One case exceeds the target. When Postgres crashes on a healthy leader, Patroni keeps the lease and
 tries to restart Postgres for
@@ -914,8 +1122,9 @@ valid, its pool is healthy and has space, it runs the same commit as A, and the 
 Central's registrar answer from B. The operator reads the answer before promoting, and an alert
 fires when B has not been ready for an hour.
 
-With these in place we estimate 4 minutes to notice a dead machine and 5 to 10 to decide, then the
-fence, then the 15-minute procedure.
+With these in place we estimate 3 to 5 minutes until the alert for a dead machine, 5 to 10 for the
+operator to connect and decide, then the fence, then 1 to 3 minutes for the failover scripts. None
+of these times has been measured.
 
 #### Phase 2: guard rails
 
@@ -948,6 +1157,8 @@ fence, then the 15-minute procedure.
 
 #### Postgres replication and archive
 
+- A command that switches the primary to asynchronous mode before a standby is stopped or released,
+  which the watcher reverts once the standby has caught up.
 - The synchronous standby with its fallback ([sc-328](https://app.shortcut.com/filone/story/328))
   and the WAL archive ([sc-326](https://app.shortcut.com/filone/story/326)). Neither runs on IST-1
   yet, and this RFC builds on both.
@@ -976,6 +1187,8 @@ fence, then the 15-minute procedure.
   machine's credentials for its peer's management controller, kept in OpenBao.
 - The Phase 1 fence command, which powers the peer off, reads back its power state and never powers
   it on.
+- A Postgres write probe on a reserved connection, with commit latency and success as metrics, and
+  the kernel's pressure metrics.
 - Exporters for drive health, memory errors and temperatures, and log rules for out-of-memory kills
   and kernel lockups.
 - For Phase 2: the lockup panics, `kernel.panic` and `failmode=panic` on the data pool, and the OOM
@@ -994,7 +1207,8 @@ fence, then the 15-minute procedure.
 - The alert for an appliance container that is not running tolerates the containers a standby keeps
   stopped.
 - The outside probe of the S3 endpoint, the per-machine stopped-reporting rule, and alert rules for
-  the new hardware signals, the standby's readiness and the standby's sync state.
+  the new hardware signals, the standby's readiness, the standby's sync state and replication lag,
+  commit latency, the outside probe's latency, and etcd's disk sync time and leader changes.
 - A second person in the escalation chain.
 
 #### IST-1 site
@@ -1105,9 +1319,21 @@ IST-1](#the-virtual-ip-on-ist-1)). The others are open.
   that a restart does not fence again, and how the step meets the switchover script. The fence agent
   also passes the controller's password to `ipmitool` on the command line, where other local users
   can read it, and we need a way around that.
+- How the old leader's Postgres rejoins after an unplanned failover. Patroni's
+  [`use_pg_rewind`](https://patroni.readthedocs.io/en/latest/yaml_configuration.html) rewinds it to
+  the new leader's timeline and needs data checksums or `wal_log_hints`.
+  `remove_data_directory_on_rewind_failure` rebuilds it when the rewind fails. Both are off by
+  default, and without them the old leader needs `patronictl reinit`.
+- Whether to enable Patroni's [failsafe
+  mode](https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html). It keeps the primary
+  running when etcd loses its quorum, as long as the primary reaches the other Patroni member
+  through its REST API. It would cover a lost witness followed by a failed etcd member on A or B. It
+  would not cover the loss of the standby.
 - None of the Phase 2 mechanism has been run. A test with stand-in apps that log every action would
   measure, for each failure in the table, how long the old leader's last action precedes the new
-  leader's first.
+  leader's first. The same test covers a partition between A and B while both reach the witness,
+  including OpenBao's behaviour in it, the commit stall when a standby loses power, a witness with a
+  stalling disk, and an old leader whose OpenBao rejoins three voters with its old Raft data.
 
 #### Hardware signals and automatic switchover
 
@@ -1139,7 +1365,7 @@ Four checks settle it.
 **If a controller can be reached only from its own machine**, the Phase 1 fence goes back to the
 options under [Fencing an unresponsive machine in Phase
 1](#fencing-an-unresponsive-machine-in-phase-1). The role agent keeps the 35-second delay for every
-failover, at 70 to 75 seconds. The comparison with
+failover, at 70-75 seconds. The comparison with
 [Pacemaker](#pacemaker-compared-with-patroni-and-the-role-agent) changes as that section describes.
 
 **Limits.** A controller usually shares its machine's power, so a power-off cannot be confirmed in
@@ -1303,10 +1529,10 @@ agent's lock file.
 **3. Its worst case can miss the target, and it costs more to operate.** A controller that does not
 answer sends Pacemaker to the second level, and the levels run one after the other. The failed
 attempt takes an estimated 20 to 30 seconds, and the watchdog wait follows it, 75 seconds in our
-estimate. We estimate 110 to 130 seconds to S3 serving, at or past the 2-minute target. A machine
-that lost power is in this case, and so is a machine whose controller shares the network port that
+estimate. We estimate 110-130 seconds to S3 serving, at or past the 2-minute target. A machine that
+lost power is in this case, and so is a machine whose controller shares the network port that
 failed. The role agent runs its fence attempt inside the 35-second delay, so a silent controller
-adds nothing to its 70 to 75 seconds.
+adds nothing to its 70-75 seconds.
 
 The watchdog wait is an interval we would have to derive ourselves, like the role agent's start
 delay. A machine cut off from its peers can keep reporting quorum for the quorum device's
@@ -1350,7 +1576,7 @@ cluster database, and the controllers have power and a network path independent 
 
 If the controllers can be reached only from their own machines, Pacemaker keeps the watchdog level
 alone. It then confirms no more than Patroni does, and we estimate 90 to 100 seconds for a lost
-machine, against 70 to 75 with the role agent.
+machine, against 70-75 seconds with the role agent.
 
 #### Patroni's callbacks and its pre-promote hook
 
@@ -1409,5 +1635,12 @@ Phase 2 adds:
   cluster](https://patroni.readthedocs.io/en/latest/existing_data.html)
 - [OpenBao: Raft storage configuration](https://openbao.org/docs/configuration/storage/raft/)
 - [OpenBao: integrated storage](https://openbao.org/docs/concepts/integrated-storage/)
+- [Patroni: replica bootstrap](https://patroni.readthedocs.io/en/latest/replica_bootstrap.html)
+- [Patroni: dynamic
+  configuration](https://patroni.readthedocs.io/en/latest/dynamic_configuration.html)
+- [Patroni: DCS failsafe mode](https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html)
+- [etcd: runtime reconfiguration](https://etcd.io/docs/v3.6/op-guide/runtime-configuration/)
+- [etcd: configuration flags](https://etcd.io/docs/v3.6/op-guide/configuration/)
+- [OpenBao: `operator raft` commands](https://openbao.org/docs/commands/operator/raft/)
 - Caddy 2.11: the ACME HTTP challenge handler in `modules/caddyhttp/server.go` and
   `modules/caddytls/tls.go`
