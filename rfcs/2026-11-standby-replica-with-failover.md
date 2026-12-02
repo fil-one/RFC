@@ -333,3 +333,1082 @@ non-voter keep the active machine independent of the standby.
 - [Forge Instances & Pilot Regions](./2026-09-forge-instances.md)
 
 ## Appendix A: Claude's report
+
+### Hazards of two active machines
+
+Only one machine may run Ingot and Piri. Two active machines working from diverged copies of the
+database destroy data that the other one still references:
+
+- **Ingot** runs release, expiry and multipart auto-abort tasks that ask Central to remove or abort
+  blobs. The delegations they use stay valid for about 8 days. An Ingot left running on the old
+  machine can remove blobs the new one references, and can destroy a multipart object completed on
+  the new one (ingot@4f00840).
+- **Ingot** assumes it is the only instance. A second Ingot started against the same database
+  deletes the first one's open catalog segment.
+- **Piri** deletes blobs from the shared bucket when an allocation expires in its own database, and
+  sends chain transactions from the node's wallet. It has no guard against a second instance with
+  the same identity (piri@a6ee009).
+- **Postgres** on the old machine accepts commits alone once it has fallen back to asynchronous
+  replication, so the two histories diverge.
+- **OpenBao** on the old machine takes leadership back from the promoted standby when it restarts
+  with its old Raft data (see [Measurements](#measurements)).
+
+In the code paths we read, Ingot and Piri record a background task in Postgres before the task acts
+on another service. The hazard therefore needs a Postgres that still accepts writes. In Phase 1 the
+old machine's Postgres does. In Phase 2 Patroni demotes it, which is the main reason the automatic
+failover can be safe.
+
+Both phases keep Ingot and Piri stopped on the standby, and a machine that loses the active role
+must stop them before the other machine starts them.
+
+### Fencing a machine that stopped answering
+
+Both phases fence a machine that stopped answering by powering it off through its management
+controller. The design assumes that each machine's controller can be reached from the other machine,
+which is not yet verified on IST-1 (see [The management controller](#the-management-controller)).
+
+One question remains for the Phase 1 runbook: what to do when the controller does not answer, and
+how to keep a machine that was powered off from coming back as a second active machine. We list the
+options under [Fencing an unresponsive machine in Phase
+1](#fencing-an-unresponsive-machine-in-phase-1) and ask reviewers to weigh in.
+
+### Guarantees and targets
+
+#### Durability
+
+A second fault during a degraded period can lose writes. When the standby has been missing for a set
+time, the active machine falls back to asynchronous replication and keeps accepting writes, as
+[sc-328](https://app.shortcut.com/filone/story/328) specifies. If the active machine then dies
+before the standby has caught up, the standby lacks the writes committed in between. The fallback
+alerts, so an operator knows before promoting that the standby may be behind, and the WAL archive
+holds those writes up to its own lag of 60 seconds plus upload time.
+
+An S3 write is acknowledged when Ingot has sent its complete response. For `CompleteMultipartUpload`
+that is the final XML body: Ingot sends the 200 status line before the commit to keep the connection
+alive (ingot@4f00840).
+
+#### Recovery time
+
+S3 availability sets the targets: 15 minutes of procedure for the manual failover and under 2
+minutes for the automatic one. We measure both in drills.
+
+The 15 minutes cover the operator's steps up to S3 serving again. They exclude the time to notice
+the loss and decide, and the time to fence the old machine. The fence takes seconds while the old
+machine's management controller answers. When it does not, the time depends on the [open
+question](#fencing-an-unresponsive-machine-in-phase-1) and can be the provider's response time.
+
+### Phase 1 in detail
+
+#### One active role
+
+The Postgres primary, the OpenBao voter, the virtual IP, Ingot and Piri move together as one role.
+Ingot and Piri talk only to the Postgres and the OpenBao on their own machine, so no service needs
+to discover where the primary is.
+
+#### Promoting Postgres
+
+B runs a synchronous standby of A's cluster, with the automatic fallback to asynchronous mode that
+[sc-328](https://app.shortcut.com/filone/story/328) specifies. We take the replication design from
+that ticket unchanged and add the promotion:
+
+- The promotion script records B's last received and last replayed WAL positions and the time of its
+  last replayed transaction, then promotes B.
+- B knows only what it received. Whether A committed alone before it died shows in the fallback
+  alert. When the alert fired, the operator chooses between promoting at once and first replaying
+  the WAL archive past B's position, which is the slower path the disaster recovery RFC describes.
+- A promoted standby [does not archive WAL it did not generate
+  itself](https://www.postgresql.org/docs/18/warm-standby.html#CONTINUOUS-ARCHIVING-IN-STANDBY). The
+  segments A had finished and not yet uploaded never reach the archive, so the archive has a hole at
+  every unplanned promotion. How we close it is [open](#the-wal-archive-after-a-promotion).
+- A promoted B has no standby, so the script clears `synchronous_standby_names`. The watcher from
+  sc-328, which switches the primary between synchronous and asynchronous mode, restores the setting
+  once the rebuilt A has caught up.
+
+#### OpenBao on the standby
+
+B's OpenBao is a non-voter until a script promotes it.
+
+- **While A is up**, B serves transit operations and KV reads from its own copy and forwards writes
+  to A.
+- **After A is lost**, B keeps serving transit operations and KV reads with no leader. Token
+  renewals and every other write fail on B until it is promoted. The node's tokens have a 72-hour
+  period, which is the deadline for the promotion.
+- **An unplanned promotion** uses OpenBao's [`peers.json`
+  recovery](https://openbao.org/docs/concepts/integrated-storage/). The script writes a file naming
+  B as the only voter and restarts B:
+
+  ```json
+  [{ "id": "<node id of B>", "address": "<Raft address of B>", "non_voter": false }]
+  ```
+
+  The id and address must match B's live Raft configuration exactly, and the file must be readable
+  by the `openbao` user. A wrong id fails silently and leaves B a standby that cannot write. An
+  unreadable file leaves B sealed. The script takes both values from a record checked while A was
+  up, and verifies with `bao operator raft list-peers` that B is leader and voter afterwards.
+
+- **A planned switchover** uses `raft promote` for B, `step-down` on A and `raft demote` for A. The
+  script waits until B is listed as a voter before the step-down. Otherwise A is still the only
+  voter and regains leadership.
+
+#### Ingot on the standby
+
+Ingot runs on the active machine and is stopped on the standby. What follows is read from Ingot at
+4f00840.
+
+- **What it keeps.** Its durable state is in Postgres and in the blobs Piri stores, and both survive
+  the loss of A. Its data directory holds a cache and catalog segments, and nothing in it has to
+  reach B.
+- **What the standby holds.** The image, pulled, and the configuration and keys, which the deploy
+  renders from OpenBao. Ingot never writes its own configuration. Both machines render the same
+  identity and hostname, so Central sees one Ingot.
+- **Its first start on B.** Ingot runs its migrations when it starts, so it starts only after
+  Postgres is promoted. With an empty data directory it rebuilds the unshipped part of its catalog
+  from the journal in Postgres, and the cache refills as objects are read. It picks up the
+  background tasks A had claimed once their 30-second leases lapse.
+- **Requests in flight.** A `PutObject` is acknowledged after Piri has the bytes and Postgres has
+  committed, so an acknowledged object is on B. A request that got no answer may or may not have
+  committed, and the client retries it. A multipart upload continues on B with the parts already
+  acknowledged.
+- **OpenBao.** Ingot wraps object keys through the transit engine of the OpenBao on its own machine.
+  B's OpenBao serves that with no leader, so Ingot can run before OpenBao is promoted. The token it
+  uses is renewed by reconcile, which needs OpenBao promoted within the token's 72 hours.
+- **A catalog detail.** Ingot holds in memory which segments it may ship. After a rebuild it ships a
+  bucket's segments again at that bucket's next write.
+
+#### Piri on the standby
+
+Piri runs on the active machine and is stopped on the standby. What follows is read from Piri at
+a6ee009 and measured in a lab (see [Measurements](#measurements)). It applies to a site with a
+single Piri on the appliance host.
+
+- **What it keeps.** Its records, its task queue and the wallet key are in Postgres. Its blobs are
+  on the site's S3-compatible storage, which both machines reach. Both survive the loss of A.
+- **What is local.** `piri-config.toml`, which `piri init` writes and the deploy does not render,
+  and a keystore that init fills from the wallet key. B's data directory is empty until Piri first
+  starts there.
+- **What the standby holds.** The image, pulled, an empty data directory, and the identity key,
+  wallet key and storage credentials, which the deploy renders from OpenBao.
+- **Its first start on B.** The entrypoint runs `piri init` on the empty directory. Init finds the
+  provider registered on chain, reads the proof set from Postgres, registers with Central and writes
+  the configuration. It sends no transaction and took a third of a second in the lab. It needs the
+  chain RPC and Central's registrar, which is why the failover script checks both first.
+- **One node to everyone else.** B starts with the same identity, wallet and proof set, so Central
+  and the chain see the node they knew. Piri names its task worker after its identity, so B resumes
+  the tasks A had claimed.
+- **The trap.** Init reads the proof set from Postgres only. Started against an empty database, it
+  creates a second proof set on chain and pays for it. Piri must therefore never start on B before
+  Postgres is promoted, and the guard under [Prerequisites](#prerequisites) removes the trap.
+- **Proofs.** A restart at the wrong moment can cost Piri a proof. The node's deploys wait for a
+  safe moment before they restart Piri, for up to 45 minutes, and a planned switchover does the same
+  before it stops Piri on A. An unplanned failover cannot wait. We have not measured how long Piri
+  may stay down before it misses a proof.
+
+#### The virtual IP on IST-1
+
+The IST-1 provider has confirmed the virtual IP. A and B sit on the same layer 2 network, the NAT
+forwards ports 80 and 443 to the virtual address, and the address moves between the machines by ARP.
+The provider runs no API for the move: the machine that takes the role claims the address on its own
+interface.
+
+#### DNS fallback for the entry point
+
+A site whose provider cannot support a virtual IP falls back to a DNS repoint: a pull request in the
+infrastructure repository changes the node's A records to the second machine's public address. The
+records' TTL drops from 300 to 60 seconds. This path needs a second public address and adds the time
+to merge and apply the change, plus the TTL, to every failover. IST-1 does not need it.
+
+#### Forwarding ACME challenges
+
+The certificate authority validates a hostname by connecting to the entry point, which reaches only
+the active machine. The active Caddy therefore forwards ACME HTTP-01 challenge requests it has no
+answer for to its peer over the LAN. Caddy's own challenge handler runs before the site's routes and
+passes on a token it does not know, so an explicit `http://` site block receives the request:
+
+```caddyfile
+(acme_peer) {
+	@peer_challenge {
+		path /.well-known/acme-challenge/*
+		not header X-Filone-Acme-Forwarded *
+	}
+	handle @peer_challenge {
+		reverse_proxy {$CADDY_PEER_ADDR}:80 {
+			header_up X-Filone-Acme-Forwarded 1
+		}
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}
+
+http://{$PIRI_HOSTNAME}, http://{$INGOT_HOSTNAME} {
+	import acme_peer
+}
+```
+
+The header stops a request from bouncing between the two machines. The TLS-ALPN-01 challenge cannot
+be forwarded this way, so each `https://` site disables it:
+
+```caddyfile
+tls {
+	issuer acme {
+		disable_tlsalpn_challenge
+	}
+}
+```
+
+Port 80 must be open between the two machines on the private link.
+
+#### Reconcile on a standby
+
+Reconcile needs one change. Today it starts every app container that is not running and creates any
+app database that is missing. On a standby it must do neither.
+
+#### Unplanned failover
+
+An operator runs these steps on B after deciding that A is lost.
+
+1. **Fence A.** The operator powers A off from B through A's management controller and reads back
+   that the power is off. What to do when the controller does not answer is the [open
+   question](#fencing-an-unresponsive-machine-in-phase-1).
+2. **Promote Postgres** on B, as described under [Promoting Postgres](#promoting-postgres).
+3. **Promote OpenBao** on B with `peers.json`.
+4. **Claim the virtual IP**, or merge the DNS change.
+5. **Start Piri, then Ingot.** The script first checks that the chain RPC and Central's registrar
+   answer, because Piri's first start on B runs `piri init`, which needs both.
+6. **Enable the single-writer timers** on B.
+
+The fence command runs the packaged
+[`fence_ipmilan`](https://github.com/ClusterLabs/fence-agents/blob/v4.17.0/agents/ipmilan/fence_ipmilan.py)
+agent with its `off` action. The agent sends the power-off and reads the power state once a second
+until it says off. The command never powers A on again: in Phase 1 a machine that boots starts every
+container.
+
+[Ingot on the standby](#ingot-on-the-standby) and [Piri on the standby](#piri-on-the-standby)
+describe what each does on its first start on B.
+
+#### Planned switchover
+
+1. Stop Ingot and Piri on A, once Piri reports that a restart will not cost a proof.
+2. Shut down Postgres on A cleanly, so B receives every WAL record, then promote B.
+3. Move OpenBao leadership with promote, step-down and demote.
+4. Move the virtual IP, or merge the DNS change.
+5. Start Piri and Ingot on B and enable the single-writer timers.
+6. Restart A's Postgres as a standby of B.
+
+We have not rehearsed this sequence. Step 6 in particular may need a rebuild of A's Postgres from B.
+
+#### Rejoining the old active machine
+
+Nothing fails back automatically. An operator rebuilds the old A as the standby:
+
+1. Empty A's OpenBao Raft directory before its OpenBao starts. A then joins B as a non-voter.
+2. Rebuild A's Postgres from B and attach it as the synchronous standby.
+3. Leave Ingot, Piri and the single-writer timers stopped on A.
+
+A machine that was off for more than 72 hours also needs a new unseal token from Central.
+
+A fenced A is powered off, and a normal boot would start every service on its old state. How A boots
+for the rebuild without acting is part of the [open
+question](#fencing-an-unresponsive-machine-in-phase-1).
+
+### Optional follow-up: the import service on IST-1
+
+IST-1 runs one more service while a migration lasts: the import service, with a host firewall for
+its port and a site-to-site VPN to Central, through which it reaches its ledger in Central's
+database. Nothing else on the node uses the VPN.
+
+The proposal leaves the service out of scope. Imports then stop when the active role moves, until an
+operator sets up the service and its VPN on the new active machine. S3 service is unaffected. The
+step described here is optional and can follow Phase 1. It keeps the service prepared on the standby
+and adds it to the failover procedures. It applies to IST-1 only, because no other site runs the
+service or has the VPN. Phase 2 assumes that the service has left the node.
+
+With this step the standby holds the service ready and stopped.
+
+- **The import service.** Its image is pulled, its secrets are rendered and its container is
+  created. A standby never starts it. Every apps deploy [starts
+  it](https://github.com/fil-forge/infra-nodes/blob/a36bd8d90bc41db004a2b236039a4996ba8108bd/scripts/host/deploy-apps.sh#L349-L354)
+  today, so the deploy scripts apply the machine role to it as they do to Ingot and Piri.
+- **The firewall.** The table that guards the service's port is loaded from the standby's own copy
+  of the client list. That list is a host file outside git and OpenBao, so an operator keeps the two
+  copies equal.
+- **No VPN.** The standby has none. Central defines one connection for the site, and two daemons
+  behind one public address would compete for its tunnels. An operator sets the VPN up on B after a
+  failover.
+
+The procedures gain these steps.
+
+- **Fence.** Powering A off stops the import service and A's VPN. Both have to stay off when A boots
+  again. The service's ledger is at Central and stays writable from a machine that has lost the
+  role, so stopping the service is what fences it.
+- **Unplanned failover.** Once Ingot is healthy on B, the operator sets up the VPN on B, checks that
+  a tunnel is up and starts the import service. If the fallback alert had fired before A was lost,
+  the operator first checks that the accounts imported since then name only data B's Ingot holds.
+- **Planned switchover.** The import service stops on A before Ingot does, and A's VPN stops before
+  the operator sets up B's.
+- **Rejoin.** The import service stays stopped on A, and A's VPN is removed.
+
+Until an operator has run these steps, imports stay stopped. An import in flight needs no cleanup,
+because its client sends it again.
+
+Two more questions go to the provider with the ones under [Questions for the IST-1
+provider](#questions-for-the-ist-1-provider): whether the NAT can forward TCP 8080, the service's
+port, to the same private address as 80 and 443 with the rule that admits the service's clients, and
+which public address B's outbound traffic leaves from. The VPN works from B without a change at
+Central only if that address is A's. The DNS fallback does not move the service, whose clients dial
+an address.
+
+### Phase 2 in detail
+
+#### Moving from Phase 1
+
+A site moves from Phase 1 to Phase 2 in place. Patroni can [take over an existing
+cluster](https://patroni.readthedocs.io/en/latest/existing_data.html), which is how a Phase 1 site
+keeps its primary and replica. OpenBao promotes B to a voter and joins the witness as a third. With
+three voters the cluster elects a leader by itself, so Phase 2 has no `peers.json` step.
+
+#### The witness
+
+A small third machine sits at the site in its own failure domain. It runs an etcd member and an
+OpenBao voter, and no Postgres, Ingot or Piri.
+
+The witness holds a full copy of OpenBao's store, so we trust it like A and B and give it the same
+access controls. It needs its own unseal token from Central.
+
+#### Replication and the watchdog
+
+Patroni also manages synchronous replication and arms a watchdog.
+
+- **Replication.** Patroni's
+  [`synchronous_mode`](https://patroni.readthedocs.io/en/latest/replication_modes.html) replaces
+  sc-328's watcher. Patroni records the current synchronous standby in etcd and never promotes a
+  standby that is not recorded there. When the standby is missing, commits block until Patroni's
+  next pass removes it from the record, and the primary then continues alone. The durability rule is
+  the same as in Phase 1, and a stale standby cannot be elected.
+- **Watchdog.** Patroni arms the Linux software
+  [watchdog](https://patroni.readthedocs.io/en/latest/watchdog.html) (softdog) before it promotes
+  Postgres. A machine whose Patroni stops sending heartbeats is reset, and Patroni's timings leave a
+  safety margin between the reset and the expiry of the lease. We require the watchdog on both
+  machines. A hardware watchdog, from the chipset or the management controller, would also cover a
+  hung kernel (see [The management controller](#the-management-controller)).
+
+#### The entry point in Phase 2
+
+Phase 2 requires the virtual IP, because a DNS change cannot meet the 2-minute target. Which program
+moves the address is [open](#phase-2-details).
+
+#### The role agent
+
+Ingot, Piri and the single-writer services have to run on the machine that holds the Postgres
+primary and be stopped on the other. A role agent that follows Patroni does this. We compared it
+with Pacemaker and with Patroni's callbacks (see [Alternatives in detail](#alternatives-in-detail)).
+
+The role agent is a small host service on A and B. It asks the local Patroni [REST
+API](https://patroni.readthedocs.io/en/latest/rest_api.html) once a second whether this machine is
+the primary, and starts or stops Ingot and Piri to match. Every poll reads the current state, so a
+missed poll or a restarted agent corrects itself a second later.
+
+- **Stop.** When `GET /primary` returns 503, or fails to answer three times in a row, the agent
+  kills the app containers. If Docker does not confirm within 10 seconds that they are gone, the
+  agent reboots the machine through the kernel's sysrq trigger, which does not wait on systemd or
+  Docker.
+- **Start.** When `/primary` has reported a running primary for 35 seconds, the agent starts Piri
+  and then Ingot, from containers that reconcile has already created on the standby.
+- **Fence.** When the agent sees its machine change from standby to running primary, it asks the old
+  leader's Patroni over the private link. If it gets no answer, it powers the old leader off through
+  its management controller, with the packaged
+  [`fence_ipmilan`](https://github.com/ClusterLabs/fence-agents/blob/v4.17.0/agents/ipmilan/fence_ipmilan.py)
+  agent. Once the power state reads off, the agent starts the apps without waiting out the delay,
+  and then powers the old leader on again so that it returns as the standby. If the controller has
+  not confirmed by the end of the 35 seconds, the apps start as above. An old leader whose Patroni
+  answers is not powered off.
+- **Planned switchover.** The operator's script stops the apps on the old leader, confirms that they
+  are gone and tells the new leader's agent so. The agent then starts the apps as soon as Postgres
+  is promoted, without the 35-second delay. It powers nothing off.
+- **Restart policy.** The app containers change from `restart: unless-stopped` to `restart: "no"`.
+  The agent is then the only thing that starts an app, and it restarts a crashed one after 5
+  seconds.
+- **Reconcile and deploys** ask Patroni the same question at the moment they act. On a standby they
+  render secrets, pull images and create containers, and start nothing.
+- **Maintenance.** While Patroni is [paused](https://patroni.readthedocs.io/en/latest/pause.html),
+  the agent starts and stops nothing. Patroni does not demote a primary in that mode either, so the
+  operator is responsible for keeping one machine active until the pause ends.
+
+Four things keep the apps from acting on both machines:
+
+1. The agent on the old leader kills the apps within a few seconds of Patroni reporting the loss.
+2. Patroni demotes Postgres, and the watchdog resets a machine whose Patroni hangs. Background tasks
+   that act on other services stop within about 32 seconds of losing a writable database.
+3. The agent on the new leader waits 35 seconds before it starts anything, which is longer than that
+   window.
+4. The agent skips the wait only when the old leader's controller has confirmed the power-off or, in
+   a planned switchover, the script has confirmed that the old leader's apps are gone.
+
+The 32 seconds come from reading Ingot at 4f00840 and Piri at a6ee009, and we have run none of this.
+The reading covered the calls that remove blobs and send chain transactions. It found three things
+an app can still do against a read-only database: Ingot repeats a usage report to Hilt every 10
+minutes, an S3 PUT that still reaches the old Ingot sends its body to Piri before any database
+write, and a Piri upload writes its bytes and deletes them when the transaction fails. We ask the
+Ingot and Piri teams to confirm the argument.
+
+Which component stops the apps depends on the failure:
+
+| Failure on the leader                   | What stops its apps                                                                                                               |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| It loses the network to both peers      | Patroni demotes Postgres after about 20 s, and the agent kills on the 503. The new leader powers it off if its controller answers |
+| Its kernel hangs and the lease runs out | The new leader powers it off through its controller                                                                               |
+| It loses power                          | Nothing is left to stop. Its controller is silent, and the new leader waits out the delay                                         |
+| Patroni hangs                           | The watchdog resets the machine; the agent also kills once the lease has run out                                                  |
+| Docker hangs during a role change       | The kill times out and the agent reboots the machine                                                                              |
+| The agent hangs or dies                 | systemd restarts it within about 15 s, and it kills on its first poll                                                             |
+| Planned switchover                      | The operator's script stops the apps gracefully before it asks Patroni to switch                                                  |
+
+A gap remains when the agent cannot kill the apps and the reboot fails too. The apps then stay up
+without a writable database until someone intervenes. The fence step does not close this gap,
+because the new leader powers off only an old leader whose Patroni has stopped answering.
+
+Only the machine that holds Patroni's leader lock runs the fence step, and only after its own
+promotion. The lock needs a majority in etcd, so a machine cut off from both peers cannot take it,
+and the two machines cannot power each other off. The witness holds no controller credentials and
+fences nothing. Four risks come with the step:
+
+- Each machine holds credentials that can power the other off, so a compromised machine can take its
+  peer down.
+- A leader that was cut off and has already stopped its apps and demoted Postgres is powered off all
+  the same, and pays for it with a crash recovery.
+- The confirmation is the controller's report of the power state.
+- An agent that restarts on a long-running primary while its peer is down for repair must not fence.
+  The agent therefore records the role change it has acted on.
+
+The step is a sketch, and we have run none of it. Its unspecified parts are listed under [Phase 2
+details](#phase-2-details).
+
+With Patroni's default timings we estimate about 45 seconds from the loss of the leader to S3
+serving again while the old leader's controller answers: 30 for the lease, a few to promote, 3 to 5
+to power off and confirm, and a few for Piri and Ingot to come up. With a silent controller the
+35-second delay takes the place of the power-off, and we estimate 70 to 75 seconds. A leader that
+lost power has a silent controller.
+
+One case exceeds the target. When Postgres crashes on a healthy leader, Patroni keeps the lease and
+tries to restart Postgres for
+[`primary_start_timeout`](https://patroni.readthedocs.io/en/latest/dynamic_configuration.html), 300
+seconds by default. We set that value explicitly.
+
+**Single-writer services.** The OpenBao snapshot timer and the base backup timer stay enabled on
+both machines. Each service asks Patroni when it starts, through an `ExecCondition` in its unit, and
+systemd skips it on a machine without the leader lock. No step runs at the moment the role changes,
+so none can be missed. WAL archiving needs no handling, because Postgres archives only while it is
+the primary. The alert on a stale OpenBao snapshot changes to the newest snapshot across the site's
+machines, since a standby takes none.
+
+#### Packaging Patroni
+
+Patroni runs in the Postgres container, in an image we build on the stock Postgres image.
+`/dev/watchdog` is passed into the container and the `softdog` module is loaded on the host. The
+compose service keeps its name, data path and limits.
+
+This packaging has one hazard. A SIGKILL to the leader's Patroni closes the watchdog without
+disarming it, and the host reboots. `docker kill`, the out-of-memory killer and a `docker stop`
+whose grace period ends all send one. The stop grace period must then exceed the longest Postgres
+shutdown, and a platform deploy that recreates the container on the leader needs a switchover first.
+
+The alternative is to run Patroni and Postgres as systemd services on the host, with direct access
+to the watchdog and to Docker. Postgres would then leave Compose: it loses the digest pin and the
+compose limits, and the apps reach it through the host.
+
+#### Piri in Phase 2
+
+Phase 2 treats the two alternatives under [Appliance components](#appliance-components) the same way
+as Phase 1.
+
+- **A single Piri on the appliance host** follows the elected leader like Ingot. It needs the same
+  refusal to create a proof set and runs the same `piri init` on its first start.
+- **Multiple Piri instances** are outside the election. The appliance hosts fail over the core
+  alone.
+
+### Detection and triggers in detail
+
+This section proposes what pages a person, how an operator decides in Phase 1, and what may move the
+role with nobody involved in Phase 2. It comes from reading the node's configuration, Central's
+[alert
+rules](https://github.com/fil-forge/infra-central/blob/0d2bcf1f8a187978253e0a943b1377bac19c0c7a/terraform/envs/grafana/alerts.tf)
+and Patroni 4.1.5. We ran nothing on a host.
+
+#### Gaps in detection today
+
+The 15-minute procedure starts after the 25 to 31 minutes that a dead IST-1 takes to page, so
+detection is the larger part of an outage today. No rule sees an out-of-memory kill. One person is
+on call, and every escalation step pages the same person. Weekends are a known gap
+([sc-207](https://app.shortcut.com/filone/story/207)).
+
+#### What moves the role
+
+The table gives our proposed response to each condition. "Switch over" means a planned switchover
+that an operator starts at a time they choose.
+
+| Condition on the active machine                                                                                | Phase 1                                                                    | Phase 2                                                                                                                                     |
+| -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dead, powered off, or unreachable on every path                                                                | Operator fails over, after the fence                                       | Automatic failover through Patroni's lease                                                                                                  |
+| Postgres will not start                                                                                        | Operator repairs, or fails over                                            | Automatic failover after `primary_start_timeout`, which we propose to set to 30 s                                                           |
+| Kernel hang                                                                                                    | As a dead machine                                                          | Automatic failover: the kernel's [lockup detectors](https://docs.kernel.org/admin-guide/lockup-watchdogs.html) panic and reboot the machine |
+| Both drives of the mirror gone                                                                                 | As a dead machine                                                          | Automatic failover: ZFS panics the machine with [`failmode=panic`](https://openzfs.github.io/openzfs-docs/man/master/7/zpoolprops.7.html)   |
+| Alive with its uplink or entry point down                                                                      | Repair in place. Never promote next to a live machine                      | Page. No automatic action                                                                                                                   |
+| One drive of the mirror failing, pool degraded                                                                 | Page. Switch over within a day, then replace the drive                     | Page. Switch over                                                                                                                           |
+| A hardware fault the machine survived: uncorrected memory error, machine check, power supply, fan, overheating | Page. Switch over within the hour                                          | Page. Switch over                                                                                                                           |
+| Out-of-memory kills of Ingot or Piri                                                                           | Notify at one, page at three in 15 minutes. Repair in place                | The same. The role agent restarts the app                                                                                                   |
+| Out-of-memory kill in the Postgres container                                                                   | Page. Repair in place                                                      | Page. Repair in place                                                                                                                       |
+| Software faults: failing requests, a slow Postgres, a full dataset, a bad release                              | Repair in place                                                            | Page. No automatic action                                                                                                                   |
+| Central, the chain RPC or the blob store unreachable                                                           | Wait                                                                       | Page. No automatic action                                                                                                                   |
+| Its OpenBao sealed while the standby's is unsealed                                                             | Repair in place. Switch over if the repair exceeds 15 minutes              | The role agent asks Patroni for a switchover after 3 minutes                                                                                |
+| Standby out of sync                                                                                            | Page after 10 minutes                                                      | Page after 10 minutes. No automatic action while it lasts                                                                                   |
+| Lost while the standby is out of sync                                                                          | Operator chooses: wait, promote with loss, or replay the WAL archive first | No automatic failover. S3 stays down until a person decides                                                                                 |
+
+Four reasons shape the table.
+
+- **A fault that leaves Postgres running does not move Patroni.** Patroni fails over on a lost lease
+  or a Postgres that will not start. A leader whose pool has stopped keeps the lease, and so does
+  one whose kernel hangs in a way that leaves Patroni running. The panic settings turn those two
+  faults into a dead leader, which Patroni handles. They belong to Phase 2 only. In Phase 1 a
+  machine that reboots starts every container again, which is the fencing problem.
+- **Software faults follow the role.** B runs the same images against the same data, so moving the
+  role moves the fault.
+- **Hardware faults the machine survives page a person.** A predicted failure that then happens
+  costs 45 to 75 seconds through the automatic path, and a wrong automatic move costs an outage
+  nobody chose. This also assumes B is bought like A and sits beside it, so a warning on one says
+  little about the other. Whether any hardware signal should start a switchover by itself is
+  [open](#hardware-signals-and-automatic-switchover).
+- **A lost leader with a stale standby needs a person.** Promoting would discard acknowledged
+  writes, so Phase 2 leaves the cluster without a leader and pages.
+
+An out-of-memory kill of Patroni needs prevention. Patroni runs in the Postgres container, and a
+SIGKILL to it reboots the host through the watchdog (see [Packaging Patroni](#packaging-patroni)).
+PostgreSQL documents how to [spare the
+postmaster](https://www.postgresql.org/docs/18/kernel-resources.html#LINUX-MEMORY-OVERCOMMIT)
+through the OOM score, and Patroni needs the same protection, which we have not tested.
+
+#### Phase 1: the operator's decision
+
+Three paths reach the active machine, and they fail independently: the public endpoint probed from
+outside, the management path through the jump host, and the private link from B.
+
+| Public endpoint | Management path | Private link from B | Reading                                                  | Decision                          |
+| --------------- | --------------- | ------------------- | -------------------------------------------------------- | --------------------------------- |
+| down            | down            | down                | A is dead, hung, powered off or has lost all its network | Fail over, after the fence        |
+| down            | down            | up                  | A is alive and lost its uplink                           | Do not promote. Reach A through B |
+| down            | up              | up                  | The entry point failed                                   | Repair in place                   |
+| up              | any             | down                | The private link failed and replication fell back        | Change no role. Repair the link   |
+
+The first row is the only one that leads to an unplanned failover, and the three paths cannot tell a
+dead machine from one cut off on all of them. The operator then asks A's management controller for
+its power state from B.
+
+| Controller's answer | Reading                                           | Decision                                                         |
+| ------------------- | ------------------------------------------------- | ---------------------------------------------------------------- |
+| Power on            | A is hung or cut off from its network             | Power A off, read back the state, fail over                      |
+| Power off           | A is off                                          | Fail over. A stays off                                           |
+| No answer           | A lost power, or the controller's own link failed | The [open question](#fencing-an-unresponsive-machine-in-phase-1) |
+
+A readiness check runs on the standby every 5 minutes and reports whether B can take over:
+replication is streaming and B is the recorded synchronous standby, OpenBao is unsealed, the node's
+tokens have more than 24 hours left, the Ingot and Piri images are present, B's certificates are
+valid, its pool is healthy and has space, it runs the same commit as A, and the chain RPC and
+Central's registrar answer from B. The operator reads the answer before promoting, and an alert
+fires when B has not been ready for an hour.
+
+With these in place we estimate 4 minutes to notice a dead machine and 5 to 10 to decide, then the
+fence, then the 15-minute procedure.
+
+#### Phase 2: guard rails
+
+- **Patroni is the only component that fails over.** The role agent may ask Patroni for a planned
+  switchover, and Patroni [refuses](https://patroni.readthedocs.io/en/latest/rest_api.html) when no
+  standby qualifies.
+- **The agent starts a switchover on its own check only when the peer's same check passes**, the
+  standby is the recorded synchronous one and its readiness report is green. A fault both machines
+  report pages and changes nothing.
+- **One move, then a person.** After any role change the agent starts no further switchover until an
+  operator re-arms it. Patroni's failover and the fence step stay armed.
+- **Only a newly promoted leader powers a machine off.** It powers off the old leader alone, after
+  Patroni has promoted its own machine, and only when the old leader's Patroni does not answer.
+- **The sealed-OpenBao switchover starts in report-only mode.** The agent logs and alerts what it
+  would have done until we trust the signal.
+- **Nothing outside the site moves the role.** The outside probe cannot tell a machine fault from a
+  fault of the provider's network, DNS or a certificate.
+- **No sensor threshold moves the role.**
+
+### Prerequisites
+
+#### Piri changes
+
+- Piri or its entrypoint refuses to create a proof set unless it is told to provision a new node.
+  `piri init` reads the proof set from Postgres only. Started against an empty database, the current
+  entrypoint creates a second proof set on chain and pays the creation fee, and the node comes up
+  healthy on it.
+- The entrypoint bounds a first-run `piri init` with a timeout. Today the timeout applies only to a
+  re-run.
+
+#### Postgres replication and archive
+
+- The synchronous standby with its fallback ([sc-328](https://app.shortcut.com/filone/story/328))
+  and the WAL archive ([sc-326](https://app.shortcut.com/filone/story/326)). Neither runs on IST-1
+  yet, and this RFC builds on both.
+
+#### Ingot changes
+
+- Ingot exits when its database is in recovery or unreachable for longer than a bound, and `/health`
+  reports it. Ingot has no handling today for a connection that turns read-only, and its health
+  check is static. With this change Ingot stops itself on a demoted machine without the agent or
+  Docker.
+
+#### infra-nodes changes
+
+- A machine role that reconcile and the deploy scripts read at runtime. A standby never starts Ingot
+  or Piri, never creates an app database and keeps the single-writer timers off.
+- The promotion, switchover and rejoin scripts described above.
+- The standby keeps the Ingot and Piri images pulled.
+- Host scripts that write to OpenBao use client timeouts longer than 30 seconds. With A frozen and
+  its connections left open, the first writes on B blocked for 20 to 30 seconds before they failed.
+- OpenBao's TLS listener and cluster address on the private link.
+- The Caddy configuration from [Forwarding ACME challenges](#forwarding-acme-challenges).
+- One OpenBao host token per machine. Provisioning a host token revokes the previous one today.
+- `postgres-init` skips a replica. It runs `ALTER ROLE` on every start.
+- The standby readiness check, and a command that prints the operator's decision screen from B.
+- The fence agent on A and B, from Ubuntu's `fence-agents-ipmilan` and `ipmitool` packages, and each
+  machine's credentials for its peer's management controller, kept in OpenBao.
+- The Phase 1 fence command, which powers the peer off, reads back its power state and never powers
+  it on.
+- Exporters for drive health, memory errors and temperatures, and log rules for out-of-memory kills
+  and kernel lockups.
+- For Phase 2: the lockup panics, `kernel.panic` and `failmode=panic` on the data pool, and the OOM
+  score protection for the postmaster and Patroni.
+- For Phase 2: the role agent with its fence step and its systemd unit, the role check in the deploy
+  scripts, the `ExecCondition` on the single-writer units, the Patroni image, and `restart: "no"`
+  for Ingot and Piri.
+
+#### Central changes
+
+- One unseal token and one token role per machine, including the witness in Phase 2.
+- The jump host reaches each machine separately.
+- Central binds the unseal token and the jump host's destination to the node's public address today.
+  Each needs to accept the second machine. We still have to confirm whether any other allowlist
+  names the address.
+- The alert for an appliance container that is not running tolerates the containers a standby keeps
+  stopped.
+- The outside probe of the S3 endpoint, the per-machine stopped-reporting rule, and alert rules for
+  the new hardware signals, the standby's readiness and the standby's sync state.
+- A second person in the escalation chain.
+
+#### IST-1 site
+
+- A second machine at the site, on the same LAN as the first.
+- Each machine's management controller on a network the other machine can reach, and credentials for
+  it.
+- The provider's answers to the questions below.
+
+### Measurements
+
+We ran three experiments in containers on one laptop. They show how the software behaves. Timings on
+the appliance hardware and across a real network remain to be measured.
+
+**OpenBao 2.6.2 and 2.7.3**, two members with production's configuration and transit auto-unseal.
+Both versions behaved the same.
+
+| Question                                          | Result                                                                         |
+| ------------------------------------------------- | ------------------------------------------------------------------------------ |
+| B with no leader: transit, KV reads               | 200 at about 2 ms, for 11 minutes after A was killed and across a restart of B |
+| B with no leader: renewals, writes                | fail until promotion                                                           |
+| `peers.json` promotion, A's death to a write on B | median 1.4 s (2.6.2) and 1.3 s (2.7.3), 5 runs each                            |
+| Planned switchover                                | no transit call failed; writes failed for 0.5 s                                |
+| Old A rejoining with an emptied Raft directory    | non-voter in about 6 s                                                         |
+| Old A restarted with its old Raft data            | elects itself within 16 to 26 s and takes leadership from B                    |
+
+In the last case B refused every write until A was stopped again. B then recovered by itself, and
+the writes A had accepted were lost.
+
+**Piri at a6ee009** with production's entrypoint, against a local chain, registrar, Postgres and S3
+store.
+
+| Question                                        | Result                                                                  |
+| ----------------------------------------------- | ----------------------------------------------------------------------- |
+| First start on B: database, key and wallet kept | `piri init` done in 0.33 s, ready in 0.47 s (medians of 5 runs)         |
+| Same start, effect on chain                     | proof set reused, no transaction                                        |
+| Same start against an empty database            | new proof set created, creation fee paid                                |
+| Registrar or chain refusing connections         | init fails fast; Docker's restart backoff delays recovery by 43 to 44 s |
+| Chain accepting connections and never answering | init hung for the 5 minutes observed                                    |
+
+We estimate 1 to 2 seconds for the first start on the real standby, where the chain RPC and the
+registrar are a network round trip away.
+
+**Caddy 2.11** against a test certificate authority. The standby obtained certificates for both
+hostnames through the active machine's forward, under its own account and with its own keys, and did
+so again after the two swapped roles. A token neither machine knew was forwarded once and then
+redirected. We also tried storing certificates in OpenBao and rejected it (see [Certificates stored
+in OpenBao](#certificates-stored-in-openbao)).
+
+### Open questions
+
+#### Fencing an unresponsive machine in Phase 1
+
+The operator fences A by powering it off through its management controller (see [Unplanned
+failover](#unplanned-failover)). Two cases remain open.
+
+- **The controller does not answer.** A machine that lost power takes its controller with it, and a
+  controller that shares the host's network port is cut off together with the host. The operator
+  then cannot tell a dead machine from one that lost its network, and promoting B next to a live A
+  gives [two active machines](#hazards-of-two-active-machines).
+- **A boots again.** A boot starts every container, and reconcile restarts stopped containers every
+  5 minutes. A boots when an operator powers it on for the rebuild. It may also boot when power
+  returns after an outage, which depends on the controller's settings. A fenced A has to stay
+  inactive until an operator has rebuilt it as the standby.
+
+We discussed three options for these cases and have not chosen.
+
+- **Promote B only after A is confirmed stopped.** The operator stops A over SSH, or the provider
+  confirms it is powered off. Nothing needs building. Downtime lasts as long as the provider takes,
+  and a stop over SSH must also disable the reconcile timer and survive a reboot.
+- **Each machine asks its peer.** A machine that finds a newer primary on the LAN stops its apps,
+  releases the virtual IP and stops Postgres. This covers an A that boots after the promotion. It
+  does not cover a LAN split in which A still reaches the bucket and the internet.
+- **Revoke A's unseal token at Central during the promotion.** An A that boots later stays sealed
+  and cannot start its apps. This does not stop an A that is still running, which keeps serving
+  until it restarts. Revoking needs Central's OpenBao root token today. A revoke-only action in
+  Central's provisioning Lambda would remove that need. Bringing A back needs a new token, which A
+  needs anyway after 72 hours off.
+
+The options combine. We have not tested whether a revoked token keeps a restarted A sealed, or what
+happens when an A that never stopped reconnects after a network split.
+
+#### Questions for the IST-1 provider
+
+The provider has answered the questions about the entry point (see [The virtual IP on
+IST-1](#the-virtual-ip-on-ist-1)). The others are open.
+
+- Can our jump host reach each machine separately?
+- How fast is a machine powered off on request?
+- The design needs each machine's management controller on a network the other machine can reach,
+  and credentials for it. Can the provider connect the controllers that way, and may we use them?
+- Is the controller's network port its own, or shared with a host port?
+- Does the controller offer IPMI over LAN or Redfish, and a watchdog timer? Does it stay powered
+  when the machine loses a power supply?
+- What does a machine do when power returns after an outage: stay off, or boot?
+- Do A, B and the witness share a power feed or a switch?
+
+#### Phase 2 details
+
+- Which program moves the virtual IP with the role agent: the agent itself, or
+  [vip-manager](https://github.com/cybertec-postgresql/vip-manager) polling the same Patroni
+  endpoint. On IST-1 the address moves by ARP, which is vip-manager's `basic` mode.
+- Whether the 35-second start delay is long enough. It rests on a partial reading of Ingot and Piri
+  (see [The role agent](#the-role-agent)).
+- Whether an OpenBao snapshot can be taken on a machine whose OpenBao is a Raft standby. The
+  snapshot follows the Postgres leader, and the OpenBao leader can be another machine.
+- The unspecified parts of the fence step: how the agent records the role change it has acted on, so
+  that a restart does not fence again, and how the step meets the switchover script. The fence agent
+  also passes the controller's password to `ipmitool` on the command line, where other local users
+  can read it, and we need a way around that.
+- None of the Phase 2 mechanism has been run. A test with stand-in apps that log every action would
+  measure, for each failure in the table, how long the old leader's last action precedes the new
+  leader's first.
+
+#### Hardware signals and automatic switchover
+
+[What moves the role](#what-moves-the-role) proposes that a hardware fault the machine survives
+pages a person, who then runs a planned switchover. The alternative is that the role agent starts
+that switchover itself for selected signals, such as a degraded pool or an uncorrected memory error.
+It would move the role off a failing machine sooner and without waking anyone. It would also act on
+signals we have not yet collected or calibrated, and a false one costs a switchover at a time nobody
+chose. We propose to collect the signals first and decide per signal after a few months of data.
+
+#### The management controller
+
+The IST-1 machines have a baseboard management controller. The design assumes that each machine's
+controller answers IPMI on a network the other machine can reach. The node's records say the
+provider offers no out-of-band console, so the assumption has to be verified. Three parts of the
+design rest on it:
+
+- the fence in the Phase 1 [unplanned failover](#unplanned-failover),
+- the controller's answer in [the operator's decision](#phase-1-the-operators-decision),
+- the role agent's fence step in Phase 2 (see [The role agent](#the-role-agent)).
+
+Four checks settle it.
+
+- On the host, look for an IPMI system interface and list the watchdog devices the kernel offers.
+- From B, ask A's controller for its power state, and from A ask B's.
+- Unplug A's host link and ask again, to learn whether the controller shares the host's port.
+- Ask the provider how the controller is powered and who may use it.
+
+**If a controller can be reached only from its own machine**, the Phase 1 fence goes back to the
+options under [Fencing an unresponsive machine in Phase
+1](#fencing-an-unresponsive-machine-in-phase-1). The role agent keeps the 35-second delay for every
+failover, at 70 to 75 seconds. The comparison with
+[Pacemaker](#pacemaker-compared-with-patroni-and-the-role-agent) changes as that section describes.
+
+**Limits.** A controller usually shares its machine's power, so a power-off cannot be confirmed in
+exactly the case where the machine lost power. Credentials for a machine's controller give full
+control of that machine. Each machine's credentials are therefore separate and live in OpenBao, and
+the controllers sit on a network that only the two machines can reach. Every capability named here
+is to verify on the hardware.
+
+**A hardware watchdog** is a separate proposal, and it needs no controller that the peer can reach.
+Patroni can hold a hardware watchdog in place of `softdog`, which also resets a machine whose kernel
+has hung. Two devices can provide one: the controller's timer, through the kernel's [IPMI
+watchdog](https://docs.kernel.org/driver-api/ipmi.html), or a chipset watchdog, which needs no
+controller. The IPMI watchdog needs an IPMI system interface on the host. The interface we saw there
+is a network link to the controller and gives the kernel no watchdog. Patroni cannot set the timeout
+on the IPMI driver, so it has to be set as a module option, and every keepalive is a round trip to
+the controller. The controller's sensors and event log add hardware health to what we collect.
+
+#### The WAL archive after a promotion
+
+A promoted standby does not archive the WAL it received from the old primary. The segments the old
+primary had not uploaded are missing from the archive after every unplanned promotion, in both
+phases. An older base backup can then be replayed up to the hole and no further.
+
+- **Take a base backup after every promotion.** `archive_mode` stays `on`, and the archive keeps one
+  writer. From the promotion until that backup completes, losing both machines loses everything
+  written since the hole.
+- **Archive from both machines.** With `archive_mode = always` the standby uploads every segment it
+  receives, and the archive has no hole. Every segment is uploaded twice, and the archive must
+  accept the same file twice.
+
+#### State left on a machine that was active before
+
+A machine that returns to the active role after a spell as standby still holds Ingot's segments and
+cache and Piri's configuration from its earlier term. Ingot's recovery was written for a crash on
+one machine: it seeds a database row for any segment file the database does not know. We have not
+checked whether that is safe when the other machine has since rebuilt and shipped the same data.
+Emptying those directories when a machine loses the role would avoid the question.
+
+#### The runtime role in Phase 1
+
+In Phase 2 every script reads the role from Patroni at the moment it acts. Phase 1 has no Patroni,
+and we have not designed where reconcile and the deploy scripts read the role from.
+
+#### Multiple Piri instances
+
+[Appliance components](#appliance-components) leaves open where the Piri nodes of a site with many
+of them run. One dependency on this design is already visible. A Piri that keeps its state in the
+appliance's Postgres has to reach whichever machine is the primary. Our rule that Ingot and Piri
+talk only to the Postgres on their own machine does not give it that. A Piri with its own database
+has no such dependency.
+
+#### To confirm on staging
+
+- OpenBao on B with A powered off. The measurements covered a killed and a frozen container.
+- Ingot's calls to OpenBao through the unix socket, and a `peers.json` written into the ZFS dataset
+  on the host.
+- One timed first start of Piri on the real standby.
+- Certificate issuance through the peer forward against Let's Encrypt.
+
+### Alternatives in detail
+
+#### Pacemaker compared with Patroni and the role agent
+
+Pacemaker with Corosync and a quorum device would replace Patroni, etcd, the role agent and the
+program that moves the virtual IP.
+
+Like our design, this comparison assumes that each machine's management controller answers IPMI on a
+network the other machine can reach (see [The management controller](#the-management-controller)).
+Pacemaker would fence a lost machine in two levels.
+
+1. **Power-off through the controller.** The surviving machine runs
+   [`fence_ipmilan`](https://github.com/ClusterLabs/fence-agents/blob/v4.17.0/agents/ipmilan/fence_ipmilan.py)
+   against the lost machine's controller, reads the power state until it says off, and then powers
+   the machine on again.
+2. **Watchdog.** When the controller does not answer, the survivor waits `stonith-watchdog-timeout`
+   and records the fence as assumed complete
+   ([`fenced_remote.c`](https://github.com/ClusterLabs/pacemaker/blob/Pacemaker-3.0.1/daemons/fenced/fenced_remote.c#L657-L679)).
+   The assumption is that the lost machine has reset itself: with diskless SBD, a machine that loses
+   quorum stops feeding its watchdog. The watchdog is the same device Patroni would use.
+
+The second level is needed because a controller usually shares its machine's power, and a machine
+that loses power takes its controller with it. Pacemaker's [fencing
+documentation](https://github.com/ClusterLabs/pacemaker/blob/Pacemaker-3.0.1/doc/sphinx/Pacemaker_Explained/fencing.rst)
+advises against such a controller as the only fence device. With the controller as the only level, a
+failover after a power loss would wait for an operator. The documentation shows no topology with the
+watchdog as a level. We read in the fencer's source that it supports one.
+
+We compared this with Patroni and the role agent by reading source and documentation at the versions
+Ubuntu 26.04 ships: Pacemaker 3.0.1, Corosync 3.1.9, corosync-qdevice 3.0.4, sbd 1.5.2,
+resource-agents 4.17.0 and fence-agents 4.17.0. We ran nothing, and every time below is arithmetic
+on documented defaults.
+
+**What Pacemaker does better.**
+
+- **It notices a lost machine sooner.** Corosync and the quorum device settle the new membership in
+  7 to 12 seconds. Patroni waits 30 for its lease.
+- **It is faster while the controller answers.** We estimate 25 to 35 seconds from the loss of a
+  machine to S3 serving, against about 45 with the role agent. Both power the lost machine off and
+  read back the result before the apps start, and the difference is the detection.
+- **It fences before it promotes.** Pacemaker promotes Postgres only after the power state reads
+  off. Patroni promotes when the lease expires, and the role agent fences between the promotion and
+  the start of the apps.
+- **Its fencing is configuration of maintained parts.** The fence agent, the order of the levels and
+  the rule that only the side with quorum may fence ship with the packages. The role agent calls the
+  same fence agent from a step that is code of ours.
+- **It confirms every stop on a reachable machine.** Pacemaker stops the apps there, waits for each
+  stop to return and only then promotes Postgres and starts the apps on the other machine
+  ([ordering](https://github.com/ClusterLabs/pacemaker/blob/Pacemaker-3.0.1/doc/sphinx/Pacemaker_Explained/collective.rst)).
+  After a stop that fails, the peer powers the machine off ([stop
+  failures](https://github.com/ClusterLabs/pacemaker/blob/Pacemaker-3.0.1/doc/sphinx/Pacemaker_Explained/operations.rst)).
+  The virtual IP is one more resource. We estimate 20 to 35 seconds for a Postgres crash and 30 to
+  45 for a planned switchover.
+
+We rejected it for three reasons.
+
+**1. The stale-standby rule is weaker.** Pacemaker has two Postgres agents. PAF keeps no record of
+synchronous state and leaves `synchronous_standby_names` to the administrator
+([FAQ](https://github.com/ClusterLabs/PAF/blob/007478e9949d05e05758bda4c6c1e14dffd6526b/FAQ.md)),
+and its last release is from 2020. The
+[`pgsql`](https://github.com/ClusterLabs/resource-agents/blob/v4.17.0/heartbeat/pgsql) agent does
+both jobs. It records each standby's state as a node attribute, writes the record before it lets the
+primary commit alone, and promotes only a standby recorded as in sync.
+
+The weakness is where the record lives. Pacemaker's cluster database has a copy on A and a copy on
+B. The quorum device holds a vote and [no
+data](https://github.com/corosync/corosync-qdevice/blob/v3.0.4/man/corosync-qnetd.8). Two cases
+follow.
+
+- **B is down when A falls back.** A's record of the fallback reaches only A. A then dies and B
+  boots. B and the witness form a quorum, B reads "in sync" from its own stale copy and promotes
+  itself. A power-off of A that B can confirm does not help: B's question is whether its own copy is
+  current. Corosync's
+  [`wait_for_all`](https://github.com/corosync/corosync/blob/v3.1.9/man/votequorum.5) closes this
+  case: a machine that has just started stays without quorum until it has seen its peer. The same
+  setting keeps a lone surviving machine from starting by itself after a reboot, and keeps both
+  machines down after a site power cut until the witness is back.
+- **A is cut off from B and from the witness while clients still reach it.** The agent's fallback
+  does not ask for quorum. A can record the fallback in its own copy and acknowledge writes that B
+  never receives, and B is then promoted without them. While A's controller answers, B powers A off
+  within about 20 seconds, before A's WAL sender has given up on the standby. A controller that is
+  cut off together with its host leaves A running until its watchdog resets it. `wal_sender_timeout`
+  therefore still has to outlast that reset. The same timeout sets how long commits block whenever
+  the standby really dies: 75 seconds or more, against 30 with Patroni.
+
+Patroni keeps the record in etcd, where the witness holds a copy and a change needs two of three
+members. Neither case arises.
+
+**2. Postgres and the apps leave our deployment model.** Both Postgres agents run `pg_ctl` as a
+local command. Postgres would run on the host from Ubuntu's package, without the digest pin and the
+compose limits, or in a container that Pacemaker launches itself, for which we found no deployment
+with Postgres. The stock Docker agents take a container's definition from the cluster database, so
+Ingot and Piri would need a wrapper agent of our own to stay in Compose. The deploy scripts would
+still have to know which machine is active, and would also have to set a resource unmanaged while
+they recreate its container.
+
+The path from Phase 1 is longer too. Postgres would move to the host on both machines, and the
+documented route restarts both instances through the agent, where Patroni adopts the running pair.
+After every failover and every switchover the old primary waits for an operator to remove the
+agent's lock file.
+
+**3. Its worst case can miss the target, and it costs more to operate.** A controller that does not
+answer sends Pacemaker to the second level, and the levels run one after the other. The failed
+attempt takes an estimated 20 to 30 seconds, and the watchdog wait follows it, 75 seconds in our
+estimate. We estimate 110 to 130 seconds to S3 serving, at or past the 2-minute target. A machine
+that lost power is in this case, and so is a machine whose controller shares the network port that
+failed. The role agent runs its fence attempt inside the 35-second delay, so a silent controller
+adds nothing to its 70 to 75 seconds.
+
+The watchdog wait is an interval we would have to derive ourselves, like the role agent's start
+delay. A machine cut off from its peers can keep reporting quorum for the quorum device's
+`sync_timeout`, 30 seconds by default
+([`votequorum.c`](https://github.com/corosync/corosync/blob/v3.1.9/exec/votequorum.c#L2428-L2466)),
+and then needs the watchdog timeout to reset. By our arithmetic the wait must exceed 65 seconds, and
+we would set 75 for a margin. Pacemaker's automatic value is 60, and with it the survivor could
+start up to 5 seconds before the old machine's worst-case reset. The software checks one of the
+relations between these timeouts
+([`sbd-cluster.c`](https://github.com/ClusterLabs/sbd/blob/v1.5.2/src/sbd-cluster.c#L111-L173)) and
+leaves the rest to us. Halving `sync_timeout` takes 30 seconds off the wait, and the quorum device's
+manual advises against changing that value.
+
+The step from the first level to the second needs care too. The fencer moves on only while its query
+timer runs, 72 seconds by default, and otherwise fails the operation and starts again at the
+controller. A controller that accepts the power-off and then goes silent keeps the fence agent
+polling until that limit, unless we set a shorter timeout on the fence device. We read this in one
+function of the fencer
+([`fenced_remote.c`](https://github.com/ClusterLabs/pacemaker/blob/Pacemaker-3.0.1/daemons/fenced/fenced_remote.c#L2035-L2090)),
+and a lab run would have to confirm it.
+
+A Docker daemon that hangs under healthy apps would cause a failover, where the role agent acts on a
+hung Docker only during a role change. The team would learn Corosync, the quorum device, Pacemaker's
+resource model, sbd and fencing topologies, and would keep their timeouts consistent by hand.
+
+A hybrid that keeps Patroni for Postgres and gives the rest to Pacemaker has two decision-makers
+with two quorums. Only one of them can hold the watchdog, and Pacemaker would still need an agent of
+ours that follows Patroni.
+
+The role agent takes three things from Pacemaker. It powers a lost machine off with the fence agent
+Pacemaker uses. It reboots through the kernel's sysrq trigger, as Pacemaker does when a stop fails
+and no peer can fence. A planned switchover skips the start delay once its script has confirmed that
+the old machine's apps are gone, which is the confirmed stop Pacemaker gives for a reachable
+machine.
+
+While the controller answers, Pacemaker's failover is 10 to 20 seconds faster than ours, and its
+fencing is maintained code. We give that up to keep a synchronous-standby record with three copies
+and to keep Postgres and the apps in Compose. Pacemaker becomes the better choice if Postgres moves
+to the host for other reasons, the witness becomes a full cluster member with a third copy of the
+cluster database, and the controllers have power and a network path independent of their hosts.
+
+If the controllers can be reached only from their own machines, Pacemaker keeps the watchdog level
+alone. It then confirms no more than Patroni does, and we estimate 90 to 100 seconds for a lost
+machine, against 70 to 75 with the role agent.
+
+#### Patroni's callbacks and its pre-promote hook
+
+Patroni can run a command on a role change. It sends each callback once, does not wait for it and
+does not read its result, and a newer callback kills the one still running (Patroni 4.1.5,
+[`callback_executor.py`](https://github.com/patroni/patroni/blob/v4.1.5/patroni/postgresql/callback_executor.py)).
+No callback runs while Patroni hangs, and a callback inside the Postgres container cannot reach
+Docker on the host. A fence built on events that can be lost is weaker than one that reads the state
+every second.
+
+Patroni also offers a
+[`pre_promote`](https://patroni.readthedocs.io/en/latest/yaml_configuration.html) hook for a fencing
+script. We put the fence step in the role agent because the hook cannot tell a switchover from a
+failover, has no timeout, and blocks the promotion when it fails.
+
+### Evaluation criteria
+
+Phase 1 is ready for IST-1 when these pass on staging:
+
+- A write load runs against Ingot while A is killed. After the failover, every write Ingot
+  acknowledged is readable from B.
+- The unplanned failover restores S3 service within 15 minutes of procedure, following the runbook
+  and not counting the fence.
+- A planned switchover loses no write and fails no read beyond the switch itself.
+- The fence command powers off a hung machine and a machine cut off from its network, and reports
+  the power state it read back.
+- The old A, started again without a rebuild, serves no traffic and takes nothing back from B.
+- B obtains and renews its certificates while standing by.
+
+- A powered-off active machine pages within 5 minutes, and the page names the machine.
+- The readiness check reports a standby with a sealed OpenBao, an expired certificate or a missing
+  image as not ready.
+
+Phase 2 adds:
+
+- Killing the active machine restores S3 service within 2 minutes with no operator.
+- In every failure of the table under [The role agent](#the-role-agent), the old leader is confirmed
+  powered off before the new leader's first action, or its last action precedes the new leader's
+  first by at least 30 seconds.
+- With the old leader's controller silent, the new leader starts the apps after the 35-second delay.
+- A planned switchover powers no machine off.
+- A hung Patroni resets its machine.
+- A suspended data pool and a hung kernel each end in a reboot and a failover.
+- A leader lost while the standby is out of sync leaves no leader and pages.
+
+### References
+
+- [sc-328](https://app.shortcut.com/filone/story/328): synchronous Postgres standby with fallback
+- [Patroni: replication modes](https://patroni.readthedocs.io/en/latest/replication_modes.html)
+- [Patroni: watchdog support](https://patroni.readthedocs.io/en/latest/watchdog.html)
+- [Patroni: REST API](https://patroni.readthedocs.io/en/latest/rest_api.html)
+- [Patroni: pause mode](https://patroni.readthedocs.io/en/latest/pause.html)
+- [PostgreSQL: continuous archiving in
+  standby](https://www.postgresql.org/docs/18/warm-standby.html#CONTINUOUS-ARCHIVING-IN-STANDBY)
+- [Patroni: convert a standalone to a Patroni
+  cluster](https://patroni.readthedocs.io/en/latest/existing_data.html)
+- [OpenBao: Raft storage configuration](https://openbao.org/docs/configuration/storage/raft/)
+- [OpenBao: integrated storage](https://openbao.org/docs/concepts/integrated-storage/)
+- Caddy 2.11: the ACME HTTP challenge handler in `modules/caddyhttp/server.go` and
+  `modules/caddytls/tls.go`
