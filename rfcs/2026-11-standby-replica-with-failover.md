@@ -178,12 +178,12 @@ answer for to its peer over the LAN.
 ### Phase 2: 2+1 machines with automated failover
 
 This phase keeps most of the Phase 1 layout and replaces a manual recovery process with an election
-and automated switchover.
+and automated switchover, using the third witness to handle split-brain situations.
+
+The witness is a small machine that runs only an etcd member and an OpenBao voter.
 
 The leader is the machine that holds the Postgres primary. OpenBao elects its own leader among the
 three voters, which can be any of them.
-
-The witness is a small third machine that runs only an etcd member and an OpenBao voter.
 
 ### Layout
 
