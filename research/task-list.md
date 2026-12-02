@@ -23,10 +23,10 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
   - once all n pieces are accepted, encode the stripe record and store it
 - Time out incomplete stripes and remove their accepted pieces.
 - `/stripe/remove`: remove the stripe record and every piece.
+- Count references per space, node and digest across plain blobs and stripe pieces, so `/blob/remove` and `/stripe/remove` release a node's claim only when nothing else in the space refers to it.
 - Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe. When a put's allocation has a `/stripe/add` cause, record the accepted piece against the pending stripe and do not list it in the space.
 - Store stripe records and placement in new tables in sprue's Postgres, for repair. Ingot keeps its own copy of each record in its catalog, so the MVP needs no command to fetch records from sprue.
 - Store a failure domain path (region, site, enclosure, disk) on each routing policy candidate, and place a stripe's pieces across the level the tier needs. Refuse `/stripe/add` for a space with no policy.
-- *Later:* repair, balancing and proactive checks of pieces.
 
 ## libforge
 
@@ -75,14 +75,15 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 - libforge: a copies arm of the stripe record, listing the same digest once per slot.
 - ingot: write blobs under 5 MiB with the copies scheme, sending the bytes to each of the c nodes, and read from any one copy.
 - ingot: ship catalog segments and their index blobs as copies, whatever their size.
-- sprue: place c copies in separate enclosures, and accept the same digest at several nodes in one space.
+- sprue: place c copies in separate failure domains. Recording pieces against the stripe already lets one digest sit at several nodes.
 - forge-perf: compare small-object throughput with the MVP's coded small blobs.
+
+## For the repair RFC
+
+- Repair, balancing and proactive checks of pieces, through sprue.
+- How Ingot learns that repair has moved a piece: an indexer and IPNI node, or a placement query at sprue.
 
 ## Not needed for the MVP
 
 - indexing-service. Ingot reads through its own location table. *Later:* the stripe record in the index, and identity digests.
 - guppy. *Later:* a client of the shared coding library.
-
-## Open questions that change this list
-
-- How Ingot learns that repair has moved a piece: an indexer and IPNI node, or a placement query at sprue. Not needed for the MVP.
