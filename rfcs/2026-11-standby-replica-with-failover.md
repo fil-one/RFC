@@ -950,11 +950,19 @@ pg_rewind needs three things:
 
 The rewind discards what the old leader wrote after the split. Synchronous mode promotes no standby
 that lacks a commit the old leader acknowledged, so after an automatic failover that is work no
-client saw committed. One exception is a transaction whose wait for the standby was cancelled, which
-becomes visible to other sessions without being replicated. We ask the Ingot and Piri teams whether
-such a row can be followed by an action on another service. A failover that an operator forces to a
-standby out of sync does discard commits, and its runbook snapshots the old leader's
-`control/postgres` dataset before its Patroni starts. None of this has been run.
+client saw committed. One exception is a transaction whose wait for the standby is cancelled, which
+becomes visible to other sessions without being replicated. Only a cancel request or a terminate
+ends that wait. A dropped connection or a timeout does not. The failover procedure cancels no
+backend, and the operations runbook warns against cancelling or terminating one whose wait event is
+`SyncRep`. Ingot's Postgres driver does send a cancel request when Ingot's own deadline passes, and
+Ingot flushes egress counts with a deadline of 5 seconds, so during a replication stall Ingot can
+report egress to Hilt that a rewind then removes from Postgres. A write returns only once the
+standby holds every earlier commit, so a task that commits a claim before it reads never acts on
+such a row. Ingot's task handlers and Piri's Curio tasks start with such a claim. Piri's removal
+sweep and IPNI publish task read rows committed after their claim, so they will commit a write
+before they delete blob bytes or announce an advert. A failover that an operator forces to a standby
+out of sync does discard commits, and its runbook snapshots the old leader's `control/postgres`
+dataset before its Patroni starts. None of this has been run.
 
 #### The entry point in Phase 2
 
