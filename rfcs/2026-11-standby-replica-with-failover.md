@@ -11,7 +11,7 @@
 Initially, we designed our appliance to run on a single machine. While that makes it easy to deploy
 our software stack for the region providers, it cannot meet our uptime and durability requirements.
 When that machine dies, the region's S3 endpoint stays down until we rebuild the appliance on new
-hardware, as the [disaster recovery RFC ](./2026-10-appliance-layout-and-disaster-recovery.md)
+hardware, as the [disaster recovery RFC](./2026-10-appliance-layout-and-disaster-recovery.md)
 describes. What's worse, we lose data written in the last 60 minutes before the outage.
 
 This document proposes a two-phased design:
@@ -977,11 +977,17 @@ with Pacemaker and with Patroni's callbacks (see [Alternatives in detail](#alter
 
 The role agent is a small host service on A and B. It asks the local Patroni [REST
 API](https://patroni.readthedocs.io/en/latest/rest_api.html) once a second whether this machine is
-the primary, and starts or stops Ingot and Piri to match. Every poll reads the current state, so a
-missed poll or a restarted agent corrects itself a second later. The agent runs as a systemd service
-with `Type=notify`, `WatchdogSec=5s` and `Restart=always`, and sends the watchdog keep-alive from
-its poll loop after each poll, so that systemd also restarts an agent that hangs without exiting.
-With a short
+the primary, with a 1-second timeout on the request, and starts or stops Ingot and Piri to match.
+Every poll reads the current state, so a missed poll or a restarted agent corrects itself a second
+later. The agent runs as a systemd service with `Type=notify`, `WatchdogSec=5s` and
+`Restart=always`, and sends the watchdog keep-alive from its poll loop after each poll, so that
+systemd also restarts an agent that hangs without exiting.
+
+The poll loop never waits on an action. It starts the kill or the power-off in the background with a
+deadline, keeps polling and sending keep-alives while the action runs, and acts on the deadline
+itself: the reboot after 10 seconds for the kill, the start of the apps after 35 seconds for the
+power-off. A slow Docker or management controller therefore does not trip the watchdog, and a hung
+loop still does. With a short
 [`TimeoutAbortSec=`](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutAbortSec=),
 systemd kills a hung agent without waiting out the default stop timeout of 90 seconds.
 
@@ -1006,10 +1012,12 @@ systemd kills a hung agent without waiting out the default stop timeout of 90 se
   agent, and the hold expires at a time the script sets, in case the script dies. The script stops
   the apps, confirms that they are gone, tells the new leader's agent so and asks Patroni for the
   switchover. The new leader's agent then starts the apps as soon as Postgres is promoted, without
-  the 35-second delay. It powers nothing off. The confirmation carries the hold's expiry, so a
-  confirmation left from an aborted switchover cannot shorten a later failover. The hold ends when
-  the old leader's Patroni reports a replica, when the script ends without a switchover, or when it
-  expires.
+  the 35-second delay. It powers nothing off. The confirmation expires with the hold, serves one
+  promotion only, and the hold never ends before the confirmation does. When Patroni rejects or
+  times out the switchover, the script withdraws the confirmation from the new leader's agent and
+  releases the hold only once that agent acknowledges. If the script dies or cannot reach that
+  agent, the hold stays until it expires. The hold ends when the old leader's Patroni reports a
+  replica, when the script releases it, or when it expires.
 - **Restart policy.** The app containers change from `restart: unless-stopped` to `restart: "no"`.
   The agent is then the only thing that starts an app, and it restarts a crashed one after 5
   seconds.
@@ -1028,7 +1036,7 @@ Four things keep the apps from acting on both machines:
    window.
 4. The agent skips the wait only when the old leader's controller has confirmed the power-off or, in
    a planned switchover, the script has put the old leader's agent on hold and confirmed that its
-   apps are gone.
+   apps are gone. The confirmation lapses no later than the hold.
 
 The 32 seconds come from reading Ingot at 4f00840 and Piri at a6ee009, and we have run none of this.
 The reading covered the calls that remove blobs and send chain transactions. It found three things
@@ -1101,6 +1109,29 @@ shutdown, and a platform deploy that recreates the container on the leader needs
 The alternative is to run Patroni and Postgres as systemd services on the host, with direct access
 to the watchdog and to Docker. Postgres would then leave Compose: it loses the digest pin and the
 compose limits, and the apps reach it through the host.
+
+#### Patroni's REST API
+
+Patroni's REST API listens on loopback and on the private link. The role agent, the deploy scripts
+and the `ExecCondition` checks read it locally, the fence step reads the peer's over the private
+link, and the two Patroni members call each other's during the leader race. The operator's
+switchover script and the role agent's own switchover request use its unsafe endpoints, which change
+the cluster. One of them, `POST /failover`, promotes a member [without the synchronous-standby
+check](https://patroni.readthedocs.io/en/latest/rest_api.html#failover) and can lose data.
+
+Patroni leaves every endpoint open by default, and we restrict it in three ways:
+
+- The host firewall admits the API's port on the private link only from the peer machine. The
+  witness runs no Patroni and gets no access.
+- [`restapi.allowlist`](https://patroni.readthedocs.io/en/latest/yaml_configuration.html#rest-api)
+  limits the unsafe endpoints to loopback and the two machines' private addresses.
+- `restapi.authentication` requires a username and password on the unsafe endpoints.
+  `ctl.authentication` gives the same credentials to `patronictl`, and the role agent reads them
+  from Patroni's configuration file. Reconcile renders them from OpenBao, like the other secrets.
+
+The read-only endpoints stay open to the callers the firewall admits. Basic authentication sends the
+password in clear over the private link, and whether the API also needs TLS there is
+[open](#phase-2-details).
 
 #### Piri in Phase 2
 
@@ -1275,6 +1306,8 @@ of these times has been measured.
 - For Phase 2: the role agent with its fence step and its systemd unit, the role check in the deploy
   scripts, the `ExecCondition` on the single-writer units, the Patroni image, and `restart: "no"`
   for Ingot and Piri.
+- For Phase 2: the firewall rule, allowlist and credentials for Patroni's REST API (see [Patroni's
+  REST API](#patronis-rest-api)).
 
 #### Central changes
 
@@ -1395,9 +1428,13 @@ IST-1](#the-virtual-ip-on-ist-1)). The others are open.
 - Whether an OpenBao snapshot can be taken on a machine whose OpenBao is a Raft standby. The
   snapshot follows the Postgres leader, and the OpenBao leader can be another machine.
 - The unspecified parts of the fence step: how the agent records the role change it has acted on, so
-  that a restart does not fence again, how the step meets the switchover script, and how the script
-  puts an agent on hold. The fence agent also passes the controller's password to `ipmitool` on the
-  command line, where other local users can read it, and we need a way around that.
+  that a restart does not fence again, how the step meets the switchover script, how the script
+  puts an agent on hold, and how it withdraws a confirmation. The fence agent also passes the
+  controller's password to `ipmitool` on the command line, where other local users can read it, and
+  we need a way around that.
+- Whether Patroni's REST API needs TLS on the private link, with `restapi.verify_client` set to
+  `optional` so that the unsafe endpoints also require a client certificate. Without TLS the private
+  link carries the API's password in clear.
 
 - Whether to enable Patroni's [failsafe
   mode](https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html). It keeps the primary
