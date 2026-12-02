@@ -262,8 +262,8 @@ No drive health, memory error count, temperature or fan reading leaves the host.
 3. Collect the hardware signals the host already has: drive health, the per-device error counts of
    the pool, memory errors, temperatures, and the kernel's lines for out-of-memory kills.
 
-See appendix A for detailed proposal on how to interpret various signals to decide what steps to
-perform.
+See [Detection and triggers in detail](#detection-and-triggers-in-detail) in Appendix A for a
+detailed proposal on how to interpret various signals to decide what steps to perform.
 
 ## Alternatives considered
 
@@ -293,16 +293,20 @@ Pacemaker is the established cluster manager for two machines and a witness, and
 more than the role agent. Corosync would decide membership on A and B, a quorum device on the
 witness would give the third vote, and Pacemaker would promote Postgres, move the virtual IP and
 start Piri and Ingot in a declared order. Patroni, etcd, the role agent and the program that moves
-the virtual IP would all go. The fence would be diskless SBD: a machine that loses quorum stops
-feeding the watchdog and resets itself.
+the virtual IP would all go.
 
 We rejected it for these reasons:
+
+- Its rule against promoting a stale standby is weaker, because it records which standby is in sync
+  in the cluster database, with no record on the witness to resolve conflicts.
 
 - Postgres and the apps would leave our deployment model. Postgres would run on the host from
   Ubuntu's package, without the digest pin and the compose limits, or in a container that Pacemaker
   launches itself. Ingot and Piri would need a wrapper agent of our own to stay in Compose.
 
 - Pacemaker is more complex to operate.
+
+Appendix A has the [full comparison](#pacemaker-compared-with-patroni-and-the-role-agent).
 
 ### Patroni callbacks to start and stop the apps
 
