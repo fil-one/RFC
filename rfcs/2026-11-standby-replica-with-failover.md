@@ -154,10 +154,9 @@ standby.
 
 ### Entry point for external HTTP clients
 
-A virtual IP behind the provider's NAT is the preferred entry point. The NAT
-forwards ports 80 and 443 to one private address, and the active machine
-claims that address when it takes the role. The address is never part of a
-machine's static network configuration.
+A virtual IP behind the provider's NAT is the entry point. The NAT forwards ports 80 and 443 to one
+private address, and the active machine claims that address when it takes the role. The address is
+never part of a machine's static network configuration.
 
 ### TLS Certificates
 
