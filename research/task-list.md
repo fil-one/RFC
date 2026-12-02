@@ -5,12 +5,13 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 ## ingot
 
 - Write path: cut each part or PutObject body into chunks and encode them with the shared coding library. Call `/stripe/add`, stream the n pieces, conclude the n `/http/put` receipts, wait for the n `/blob/accept` receipts, compute S from the piece digests, and record S in the manifest.
-- Catalog entry for a stripe, possibly a new arm of the blob extent union (for example `/stripeextent/0`) next to `/blobextent/0`. This would answer how a catalog entry tells a stripe from a blob.
-- Read path: fetch and check the stripe record, map the byte range onto pieces, fetch from up to k pieces, decode when a piece is missing, and check each piece.
+- Catalog entry for a stripe: a new arm of the blob extent union, `/stripeextent/0`, next to `/blobextent/0`.
+- Store each stripe record as a block in the catalog blockstore, linked from the stripe extent by S, so it ships with the catalog segments.
+- Read path: load the stripe record from the catalog blockstore, map the byte range onto pieces, fetch from up to k pieces, decode when a piece is missing, and check each piece.
 - Delete path: call `/stripe/remove` wherever a body is retired today (version delete, overwrite, abort, bucket delete).
-- Ship catalog CAR segments and their index blobs as stripes.
+- Ship catalog CAR segments and their index blobs as plain blobs in the MVP, as today.
 - When a node cannot be reached, fail the S3 write so the S3 client retries.
-- Count logical stored data, without parity, and report it with `/s3/usage/report`, which already carries decoded egress. Coded writes and reads must keep counting logical bytes, never piece bytes.
+- Count logical stored bytes added and removed per space and hour, and report them with `/s3/usage/report`, which already carries decoded egress. Logical bytes are the S3 object size of every version, plus multipart parts from upload until they are replaced, left out at Complete or aborted, as AWS bills them. Count them for every bucket, whatever the scheme, never piece bytes.
 - *Later:* very small objects stored in the catalog with identity digests.
 
 ## sprue
@@ -23,16 +24,17 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 - Time out incomplete stripes and remove their accepted pieces.
 - `/stripe/remove`: remove the stripe record and every piece.
 - Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe. When a put's allocation has a `/stripe/add` cause, record the accepted piece against the pending stripe and do not list it in the space.
-- Store stripe records and placement. Where they live is open in the checklist.
-- Store each node's site and enclosure, and use them when placing.
+- Store stripe records and placement in new tables in sprue's Postgres, for repair. Ingot keeps its own copy of each record in its catalog, so the MVP needs no command to fetch records from sprue.
+- Store a failure domain path (region, site, enclosure, disk) on each routing policy candidate, and place a stripe's pieces across the level the tier needs. Refuse `/stripe/add` for a space with no policy.
 - *Later:* repair, balancing and proactive checks of pieces.
 
 ## libforge
 
 - Capability definitions for `/stripe/add` and `/stripe/remove`.
-- Logical stored bytes in the `/s3/usage/report` arguments.
+- A failure domain path in the routing policy `Candidate`.
+- Logical stored bytes added and removed per space and hour in the `/s3/usage/report` arguments, as totals that only grow.
 - The stripe record type: a keyed union with one arm per scheme, generated with cbor-gen, decoded through a wrapper that fails on unknown keys.
-- Possibly the coding library, or a new repo: streaming interleaved encode, range-read planning, degraded decode, and the cell size rule.
+- The coding library, as a package such as `libforge/stripe`: streaming interleaved encode, range-read planning, degraded decode, and the cell size rule.
 
 ## piri
 
@@ -40,24 +42,22 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 - Confirm digest-less allocate, PUT and accept at every piece size, including pieces of a few hundred bytes.
 - Fix piece removals that revert on chain ([FIL-1657](https://linear.app/filecoin-foundation/issue/FIL-1657)).
 - Run with the 8 MiB aggregation threshold ([FIL-1656](https://linear.app/filecoin-foundation/issue/FIL-1656)). Not needed for the MVP, but needed before the compaction cost of small pieces can be measured.
-- Provide site and enclosure when registering.
-
-## delegator
-
-- Accept site and enclosure at registration and store them with the provider info, for sprue to read. How sprue reads provider info today is not yet confirmed.
 
 ## hilt
 
 - Add `/stripe/add` beside `/blob/add` in the catalog write grants, and `/stripe/remove` beside `/blob/remove` everywhere it is granted, cleanup delegations included. Keep the blob commands.
+- Take a failure domain path for each node in the admin API that sets a provider's routing policy, and pass it to `/routing/put`.
+- Store the logical stored bytes from `/s3/usage/report` and serve stored bytes as added minus removed, beside the object counts.
 
 ## smelt
 
-- Run enough piri nodes, labelled with sites and enclosures, to hold a stripe. RS 8+4 needs 12, so a smaller local scheme such as RS 2+1 or 4+2 keeps the stack light.
+- Run enough piri nodes, with a routing policy that gives each a failure domain path, to hold a stripe. RS 8+4 needs 12, so a smaller local scheme such as RS 2+1 or 4+2 keeps the stack light.
 
 ## infra-nodes and infra-central
 
-- Configure site and enclosure for each deployed node.
-- Configure the scheme in Ingot.
+- Configure the failure domain path of each deployed node in its provider's routing policy.
+- Configure the scheme in Ingot: RS 8+4 with a 1 MiB cell cap.
+- Give sprue's Postgres the same replication and backups as the other infra-central databases, since it now holds stripe records.
 - Set the aggregation threshold once FIL-1656 is settled.
 
 ## forge-perf
@@ -68,12 +68,13 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 
 ## ucan-protocol-specs
 
-- `/stripe/add`, `/stripe/remove` and the stripe record, once the implementation has landed.
+- `/stripe/add`, `/stripe/remove`, the stripe record, and the failure domain path in the routing spec's candidate, once the implementation has landed.
 
-## Fast follow: copies for blobs under 8 MiB
+## Fast follow: copies for blobs below the coding threshold
 
 - libforge: a copies arm of the stripe record, listing the same digest once per slot.
-- ingot: write blobs under 8 MiB with the copies scheme, sending the bytes to each of the c nodes, and read from any one copy.
+- ingot: write blobs under 5 MiB with the copies scheme, sending the bytes to each of the c nodes, and read from any one copy.
+- ingot: ship catalog segments and their index blobs as copies, whatever their size.
 - sprue: place c copies in separate enclosures, and accept the same digest at several nodes in one space.
 - forge-perf: compare small-object throughput with the MVP's coded small blobs.
 
@@ -84,6 +85,4 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) on 1 December 2026. Items mark
 
 ## Open questions that change this list
 
-- Where stripe records and placement live. This decides whether sprue alone or the indexer as well carries the storage work.
-- Where the coding library lives.
-- Whether a new extent arm is how the catalog names a stripe.
+- How Ingot learns that repair has moved a piece: an indexer and IPNI node, or a placement query at sprue. Not needed for the MVP.
