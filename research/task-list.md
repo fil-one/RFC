@@ -77,7 +77,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../rfcs/20
 
 ## Fast follow: copies for blobs below the coding threshold
 
-- libforge: a copies arm of the stripe record, listing the same digest once per slot.
+- libforge: a copies arm of the stripe record, holding one digest and the number of copies.
 - ingot: write blobs under 5 MiB with the copies scheme, sending the bytes to each of the c nodes, and read from any one copy.
 - ingot: ship catalog segments and their index blobs as copies, whatever their size.
 - sprue: place 3 copies in separate enclosures. Recording pieces against the stripe already lets one digest sit at several nodes.

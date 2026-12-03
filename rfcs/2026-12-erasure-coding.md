@@ -137,9 +137,13 @@ type ReedSolomonStripe struct {
 }
 
 type CopiesStripe struct {
-  size   Int
-  pieces [Multihash]    # the same digest once for each copy
+  size   Int        # length of the blob in bytes, after encryption
+  digest Multihash
+  copies Int        # c, one slot for each copy
 }
+
+# A multihash: the hash function's code, the digest length and the digest.
+type Multihash bytes
 ```
 
 The record is encoded as deterministic DAG-CBOR. S is the CID of the encoded record, with the DAG-CBOR codec and a SHA2-256 multihash, and covers the union key. Two parties that encode the same record get the same S.
@@ -179,7 +183,7 @@ type ReedSolomonScheme struct {
 }
 
 type CopiesScheme struct {
-  c Int
+  copies Int
 }
 ```
 
@@ -190,7 +194,7 @@ The invocation MUST contain a unique nonce. The `/http/put` key is derived from 
 The invocation MUST fail with:
 
 1. `UnsupportedScheme` if the scheme key is not one the upload service supports.
-1. `InvalidScheme` if k or m is less than 1, if k + m is greater than 256 (the limit for GF(2^8)), if c is less than 1, or if the cell size is less than 1.
+1. `InvalidScheme` if k or m is less than 1, if k + m is greater than 256 (the limit for GF(2^8)), if `copies` is less than 1, or if the cell size is less than 1.
 1. `InvalidSize` if `size` is 0. A zero-byte body has no stripe.
 1. `PieceTooLarge` if the largest piece would exceed the largest blob the storage nodes accept.
 1. `UnsupportedDigestCode` if `digestCode` is not SHA2-256 (`0x12`). Implementations MUST support SHA2-256.
