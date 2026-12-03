@@ -30,20 +30,37 @@ Repair is the subject of a separate RFC. This one fixes what repair builds on.
 
 ## Overview
 
-```
-catalog:        object body, one entry per stripe chunk
-                  stripe S1 at plaintext offset 0
-                  stripe S2 at the offset where stripe chunk 2 starts
+```mermaid
+flowchart TB
+  subgraph catalog["Catalog: one object body"]
+    e1["stripe S1, offset 0"]
+    e2["stripe S2, next stripe chunk"]
+  end
 
-stripe record   scheme RS 8+4, cell size, chunk size
-for S1:         slot 1   digest p1    data
-                ...
-                slot 8   digest p8    data
-                slot 9   digest p9    parity
-                ...
-                slot 12  digest p12   parity
+  e1 --> r1["Stripe record S1<br/>RS 8+4, cell size, chunk size<br/>12 piece digests in slot order"]
+  e2 --> r2["Stripe record S2"]
 
-storage nodes:  p1 ... p12, on twelve nodes, at most 4 in any one enclosure
+  subgraph encA["Enclosure A"]
+    direction TB
+    p1["piece 1"] ~~~ p2["piece 2"] ~~~ p3["piece 3"]
+  end
+  subgraph encB["Enclosure B"]
+    direction TB
+    p4["piece 4"] ~~~ p5["piece 5"] ~~~ p6["piece 6"]
+  end
+  subgraph encC["Enclosure C"]
+    direction TB
+    p7["piece 7"] ~~~ p8["piece 8"] ~~~ p9["piece 9 (parity)"]
+  end
+  subgraph encD["Enclosure D"]
+    direction TB
+    p10["piece 10 (parity)"] ~~~ p11["piece 11 (parity)"] ~~~ p12["piece 12 (parity)"]
+  end
+
+  r1 --> encA & encB & encC & encD
+
+  classDef parity fill:#fde68a,stroke:#b45309,color:#1f2937
+  class p9,p10,p11,p12 parity
 ```
 
 A write cuts the body into stripe chunks, encrypts each one, and codes the encrypted bytes into n pieces. The client calls `/stripe/add`, streams the n pieces to the n nodes the upload service allocated, and concludes the n `/http/put` receipts. Once the n `/blob/accept` receipts come back, the stripe is stored. The client computes S from the piece digests it hashed while streaming, and writes S into its catalog.
