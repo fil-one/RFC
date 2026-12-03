@@ -23,6 +23,7 @@ Repair is the subject of a separate RFC. This one fixes what repair builds on.
 - **Stripe chunk:** the bytes coded into one stripe. Ingot cuts each object body or multipart part into stripe chunks, as it cuts bodies into blobs today.
 - **Piece:** one of the n blobs a stripe chunk is coded into: k data pieces holding the stripe chunk's bytes, and m parity pieces computed from them.
 - **Cell:** the run of bytes dealt to one data piece before moving to the next. A **row** is one cell for each of the n pieces.
+- **Stripe:** the n pieces a stripe chunk is coded into, with their record, as in the staged plan. Systems that cut data into cells, such as HDFS and Ceph, use "stripe" for what this RFC calls a row.
 - **Stripe record:** the record listing a stripe's scheme and the digest of each piece, in slot order.
 - **S:** the CID of the stripe record, which identifies the stripe.
 - **Scheme:** the code and its parameters, such as Reed-Solomon with k = 8 and m = 4. Full copies are a scheme too.
@@ -79,7 +80,13 @@ Decoding treats a wrong piece as a missing one. Every piece has a digest, so a r
 
 ### The interleaved layout
 
+This layout is usually called striped, after its rows. This RFC calls it interleaved, since a stripe here is the whole set of n pieces. [How Reed-Solomon works](../research/how-reed-solomon-works.md#streaming) compares it with the contiguous layout.
+
 The stripe chunk is dealt out to the k data pieces one cell at a time: the first c bytes to data piece 1, the next c to data piece 2, and so on, returning to data piece 1 after data piece k. Each row of k data cells produces m parity cells, one for each parity piece.
+
+![A stripe chunk of nine and a half cells dealt across four data pieces and two parity pieces, one row at a time](./2026-12-erasure-coding/interleaved-layout.svg)
+
+The diagram shows a stripe chunk of nine and a half cells with RS 4+2. Each row is coded on its own, which is why the encoder needs only one row in memory. The last row is short, as described under [The short last row](#the-short-last-row).
 
 The encoder reads one row at a time, so it holds one row of n cells in memory, 12 MiB for RS 8+4 with 1 MiB cells. All n pieces grow together, and all n uploads run for the whole write.
 
