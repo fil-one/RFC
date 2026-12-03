@@ -305,7 +305,7 @@ Placement is recorded. The upload service records the node of each slot when it 
 
 Ingot codes when its scheme setting is set, which makes every new write in its region a stripe. Without the setting, writes stay plain blobs, as today. There is no per-bucket choice: each region stores data one way, as the staged plan has it, and an S3 request has nowhere to carry one.
 
-Ingot does not check routing policies. A region whose provider has no policy, or too few failure domains, has its first `/stripe/add` refused.
+Ingot's scheme and the space's routing policy are set separately, and nothing checks that they fit until a write. Sprue refuses `/stripe/add` with `NoRoutingPolicy` or `InsufficientFailureDomains` before it allocates anything, so a mismatch fails the S3 write with no bytes uploaded, and Ingot reports it as a configuration error.
 
 ### Writing
 
@@ -341,7 +341,7 @@ Ingot's catalog segments and their index blobs stay plain blobs in the first imp
 
 ## Accounting
 
-Stored bytes and egress are counted without parity. Egress is the decoded bytes served to the S3 client, as `/s3/usage/report` already carries.
+Stored bytes are counted _without_ parity or encryption overhead. Egress is the decoded, decrypted bytes served to the S3 client, as `/s3/usage/report` already carries.
 
 Pieces are not listed in the space, so stored bytes cannot be read from the space's blobs. `/s3/usage/report` gains stored bytes, reported as object counts are:
 
@@ -377,6 +377,8 @@ The copies scheme follows closely. Blobs under 5 MiB are stored as 3 full copies
 Alice's space stores a stripe chunk of 3,000,000 bytes with RS 2+1, the kind of scheme a local stack runs. Its routing policy puts three nodes in three enclosures and spreads across enclosures.
 
 The cell size is the stripe chunk's length divided by k, 1,500,000 bytes, which is above the 1 MiB cap, so the cell size is 1,048,576 bytes. A row of data is 2,097,152 bytes, so there is one full row and a last row of 902,848 bytes. Data piece 1 is 1,048,576 + 902,848 = 1,951,424 bytes. The last row's data all falls in data piece 1's cell, so data piece 2 is 1,048,576 bytes. The parity piece is as long as the longest data piece, 1,951,424 bytes.
+
+![The three pieces of the RS 2+1 example drawn to scale, with the range read in step 7 at offset 1,451,424](./2026-12-erasure-coding/example-pieces.svg)
 
 > ℹ️ Note: examples show the invocation payload; the enclosing signed envelope is elided. We use `// "/": "bafy.."` comments to denote the task link of the invocation.
 
