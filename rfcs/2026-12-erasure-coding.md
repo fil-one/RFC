@@ -160,7 +160,7 @@ The upload service stores each stripe record when the last piece is accepted, as
 
 ## `/stripe/add`
 
-An authorized agent MAY invoke `/stripe/add` on a space to store one stripe chunk as a stripe. The receipt and its container carry the n allocations, `/http/put` tasks and `/blob/accept` tasks, one for each slot, as `/blob/add` carries one of each.
+An authorized agent MAY invoke `/stripe/add` on a space to store a chunk of data as a stripe. The receipt and its container carry the n allocations, `/http/put` tasks and `/blob/accept` tasks, one for each slot, as `/blob/add` carries one of each.
 
 ### Arguments
 
@@ -263,15 +263,22 @@ An incomplete stripe cannot be removed with this command, because it has no S. T
 
 A storage node's place in the failure domains is a property of its candidate entry in a [routing policy]. The policy's manager sets it, so the upload service does not rely on a node's own account of where it is.
 
-```ipldsch
-type Candidate struct {
-  path optional [String]  # region, site, enclosure, disk, widest first
-}
+This RFC changes the arguments of `/routing/put` in the [routing protocol]. A candidate, empty today, gains a `path`, and the policy gains a `level`:
 
+```ipldsch
 type PutArguments struct {
   candidates CandidateSet
   level      optional Int  # the path level stripes are spread across
 }
+
+# The candidate set of a routing policy, keyed by storage node DID.
+type CandidateSet { DID: Candidate }
+
+type Candidate struct {
+  path optional [String]  # region, site, enclosure, disk, widest first
+}
+
+type DID string
 ```
 
 The `path` names the node's region, site, enclosure and disk, in that order. Recording every level now lets a later stage spread across sites or regions without collecting new labels. A node that moves is one `/routing/put` with its new path, and a node in two policies may carry a different path in each, since a stripe is placed within one policy.
@@ -648,6 +655,7 @@ The [survey](../research/erasure-coding-survey.md) behind this RFC compared Reed
 
 [trailer hash RFC]: ./2026-09-trailer-hash.md
 [routing policy]: ./2026-08-routing-policies.md
+[routing protocol]: https://github.com/fil-forge/ucan-protocol-specs/blob/main/routing.md
 [multi-blob add]: https://github.com/fil-one/RFC/pull/29
 [`klauspost/reedsolomon`]: https://github.com/klauspost/reedsolomon
 [`did:key`]: https://w3c-ccg.github.io/did-method-key/
