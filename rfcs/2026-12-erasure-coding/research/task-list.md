@@ -1,6 +1,6 @@
 # Erasure coding: tentative task list by repo
 
-Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../rfcs/2026-12-erasure-coding.md), updated 2 December 2026. Items marked *later* are outside the MVP.
+Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026-12-erasure-coding.md), updated 3 December 2026. Items marked *later* are outside the MVP.
 
 ## ingot
 
@@ -13,6 +13,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../rfcs/20
 - Ship catalog CAR segments and their index blobs as plain blobs in the MVP, as today.
 - A scheme setting: when set, every new write in the region is coded; when unset, writes stay plain blobs.
 - When a node cannot be reached, fail the S3 write so the S3 client retries.
+- When `/stripe/add` fails with `NoRoutingPolicy` or `InsufficientFailureDomains`, fail the S3 write and report a configuration error: the region's scheme and the space's routing policy do not fit.
 - Count logical stored bytes added and removed per space and hour, and report them with `/s3/usage/report`, which already carries decoded egress. Logical bytes are the S3 object size of every version, plus multipart parts from upload until they are replaced, left out at Complete or aborted, as AWS bills them. Count them for every bucket, whatever the scheme, never piece bytes.
 - *Later:* very small objects stored in the catalog, in an inline extent arm.
 
@@ -59,6 +60,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../rfcs/20
 
 ## infra-nodes and infra-central
 
+- Run enough storage nodes in each development stack to hold a stripe of a smaller scheme, such as RS 4+2, each with its own enclosure in its failure domain path.
 - Configure the failure domain path of each deployed node, and the spread level, in its provider's routing policy.
 - Configure the scheme in Ingot for regions that code: RS 8+4 with a 1 MiB cell cap. Regions without it stay on plain blobs.
 - Give sprue's Postgres the same replication and backups as the other infra-central databases, since it now holds stripe records.

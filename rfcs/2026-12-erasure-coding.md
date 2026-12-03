@@ -80,7 +80,7 @@ Decoding treats a wrong piece as a missing one. Every piece has a digest, so a r
 
 ### The interleaved layout
 
-This layout is usually called striped, after its rows. This RFC calls it interleaved, since a stripe here is the whole set of n pieces. [How Reed-Solomon works](../research/how-reed-solomon-works.md#streaming) compares it with the contiguous layout.
+This layout is usually called striped, after its rows. This RFC calls it interleaved, since a stripe here is the whole set of n pieces. [How Reed-Solomon works](./2026-12-erasure-coding/research/how-reed-solomon-works.md#streaming) compares it with the contiguous layout.
 
 The stripe chunk is dealt out to the k data pieces one cell at a time: the first c bytes to data piece 1, the next c to data piece 2, and so on, returning to data piece 1 after data piece k. Each row of k data cells produces m parity cells, one for each parity piece.
 
@@ -638,7 +638,7 @@ A reader could fetch parity up front, or when a data piece is slow, and use the 
 
 ### Other codes
 
-The [survey](../research/erasure-coding-survey.md) behind this RFC compared Reed-Solomon with locally repairable codes, regenerating codes, fountain codes and Walrus's Red Stuff. Each buys cheaper repair with something else: locally repairable codes give up surviving any m losses and have no maintained Go library, regenerating codes split each piece into hundreds or thousands of sub-chunks, fountain codes suit transmission, and Red Stuff costs 4.5 times the data because it assumes a third of nodes are dishonest. An error-correcting Reed-Solomon decoder, as Storj uses, spends two spare pieces on each wrong piece, where a digest per piece makes a wrong piece a missing one. Once stripes span data centers, a locally repairable code is worth evaluating, as a new arm of the stripe record.
+The [survey](./2026-12-erasure-coding/research/erasure-coding-survey.md) behind this RFC compared Reed-Solomon with locally repairable codes, regenerating codes, fountain codes and Walrus's Red Stuff. Each buys cheaper repair with something else: locally repairable codes give up surviving any m losses and have no maintained Go library, regenerating codes split each piece into hundreds or thousands of sub-chunks, fountain codes suit transmission, and Red Stuff costs 4.5 times the data because it assumes a third of nodes are dishonest. An error-correcting Reed-Solomon decoder, as Storj uses, spends two spare pieces on each wrong piece, where a digest per piece makes a wrong piece a missing one. Once stripes span data centers, a locally repairable code is worth evaluating, as a new arm of the stripe record.
 
 ## Future work
 
