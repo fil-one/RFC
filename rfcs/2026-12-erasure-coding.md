@@ -12,7 +12,11 @@ The [staged plan for erasure coding](https://github.com/fil-one/RFC/pull/39) set
 
 This RFC specifies the protocol and the first implementation for that stage. It adds two commands to the upload service, `/stripe/add` and `/stripe/remove`, and leaves the blob protocol on the storage nodes as it is. Each piece of a stripe is an ordinary blob, uploaded without a known digest as the [trailer hash RFC] allows, and accepted by its storage node as any blob is. The upload service records which pieces form a stripe, places them across failure domains, and identifies the stripe by the digest of a small record listing its pieces.
 
-The first implementation codes every object body in a region that is set to code, with systematic Reed-Solomon over 8 data pieces and 4 parity pieces. It stores 1.5 times the data and survives the loss of any 4 pieces, so three pieces in each of four enclosures survive losing an enclosure and one more piece. Repair is the subject of a separate RFC. This one fixes what repair builds on.
+Erasure coding is switched on for a whole region at a time. Where it is on, Ingot codes every object it stores, using systematic Reed-Solomon with 8 data pieces and 4 parity pieces. This stores 1.5 times the data and survives the loss of any 4 pieces, so three pieces in each of four enclosures survive losing an enclosure and one more piece.
+
+The code and its parameters can change as measurements, network layouts and requirements do. Every stripe records the scheme it was written with, so a new scheme applies to new writes and existing stripes stay readable.
+
+Repair is the subject of a separate RFC. This one fixes what repair builds on.
 
 ## Terms
 
