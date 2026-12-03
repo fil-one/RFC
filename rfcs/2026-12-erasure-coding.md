@@ -309,7 +309,9 @@ Ingot does not check routing policies. A region whose provider has no policy, or
 
 ### Writing
 
-Ingot cuts each PutObject body or multipart part into stripe chunks of k × `max_blob_size`, just under 2 GiB of plaintext for RS 8+4. `max_blob_size` already sits under the storage nodes' blob limit with room for the encryption envelope, so each piece of a full stripe chunk fits on a node. A 5 GiB part becomes 3 stripes and 36 pieces. Pieces of a full stripe chunk are large enough to be removed from the chain in one step, and only the last stripe chunk of a body is smaller.
+Today Ingot splits any body larger than its `max_blob_size` setting into several blobs. The setting defaults to just under the largest blob a storage node accepts, 266,338,304 bytes (about 254 MiB), leaving room for the encryption envelope. The limit exists because storage nodes build each blob's piece commitment in memory, and may rise if they learn to build it as a stream.
+
+Ingot cuts each PutObject body or multipart part into stripe chunks of k × `max_blob_size`, just under 2 GiB of plaintext for RS 8+4, so each piece of a full stripe chunk fits on a node, and stripe chunks grow if the limit rises. A 5 GiB part becomes 3 stripes and 36 pieces. Pieces of a full stripe chunk are large enough to be removed from the chain in one step, and only the last stripe chunk of a body is smaller.
 
 Each multipart part is coded on its own. S3 parts are at least 5 MiB, except the last, so every part is coded whatever part size the client chooses.
 
