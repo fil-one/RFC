@@ -146,7 +146,7 @@ type CopiesStripe struct {
 type Multihash bytes
 ```
 
-The record is encoded as deterministic DAG-CBOR. S is the CID of the encoded record, with the DAG-CBOR codec and a SHA2-256 multihash, and covers the union key. Two parties that encode the same record get the same S.
+The record is encoded as DAG-CBOR. S is the CID of the encoded record, with the DAG-CBOR codec and a SHA2-256 multihash, and covers the union key. Two parties that encode the same record get the same S.
 
 The record holds nothing that can change after it is written. It does not contain S, and it does not say where pieces are stored, because repair and balancing move pieces without changing S.
 
@@ -156,7 +156,7 @@ A version of an arm pins everything needed to reproduce every piece byte for byt
 
 ### Where the record is kept
 
-The upload service stores each stripe record when the last piece is accepted, as the system of record for repair. Ingot also stores each record in its catalog block store, as a block the catalog entry links to by S. Ingot has the record in hand when it writes, so the read path never fetches a record from the upload service, and the record ships with Ingot's catalog segments. The record is content addressed, so the two copies cannot disagree.
+The upload service stores each stripe record when the last piece is accepted, as the system of record for repair. Ingot also stores each record in its catalog block store, as a block the catalog entry links to by S. Ingot has the record in hand when it writes, so the read path never fetches a record from the upload service, and the record ships with Ingot's catalog segments. DAG-CBOR gives every record one encoding, and the record is content addressed by it, so the two copies cannot disagree.
 
 ## `/stripe/add`
 
