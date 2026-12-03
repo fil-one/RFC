@@ -117,10 +117,6 @@ Every piece's length follows from the stripe chunk's length L, k and c. With R =
 
 Libraries that need equal-length inputs get the short cells zero-padded in memory, and a decoder trims each rebuilt cell to its computed length.
 
-### What is coded
-
-Ingot codes exactly the bytes it would store as a blob today. It encrypts each stripe chunk with its own content key, as it encrypts a blob, and codes the whole encryption envelope: header and ciphertext. The stripe chunk's length in the stripe record is the envelope's length.
-
 ## The stripe record
 
 ### Encoding
@@ -134,7 +130,7 @@ type StripeRecord union {
 } representation keyed
 
 type RSStripe struct {
-  size     Int          # length of the stripe chunk in bytes
+  size     Int          # length of the stripe chunk in bytes, after encryption
   k        Int          # data pieces; m is the length of pieces less k
   cellSize Int
   pieces   [Multihash]  # piece digests in slot order, data then parity
@@ -167,7 +163,7 @@ An authorized agent MAY invoke `/stripe/add` on a space to store one stripe chun
 ```ipldsch
 type AddArguments struct {
   scheme     Scheme  # the scheme and its parameters
-  size       Int     # length of the stripe chunk in bytes
+  size       Int     # length of the stripe chunk in bytes, after encryption
   digestCode Int     # multihash code every piece is hashed with
 }
 
@@ -305,6 +301,8 @@ Ingot does not check routing policies. A region whose provider has no policy, or
 Ingot cuts each PutObject body or multipart part into stripe chunks of k × `max_blob_size`, just under 2 GiB of plaintext for RS 8+4. `max_blob_size` already sits under the storage nodes' blob limit with room for the encryption envelope, so each piece of a full stripe chunk fits on a node. A 5 GiB part becomes 3 stripes and 36 pieces. Pieces of a full stripe chunk are large enough to be removed from the chain in one step, and only the last stripe chunk of a body is smaller.
 
 Each multipart part is coded on its own. S3 parts are at least 5 MiB, except the last, so every part is coded whatever part size the client chooses.
+
+Ingot encrypts each stripe chunk before coding it, exactly as it encrypts a blob today, and codes the whole envelope. Coding the ciphertext means storage nodes only ever hold encrypted bytes, and **repair can rebuild a piece from k others without the content key**.
 
 For each stripe chunk Ingot encrypts the bytes, codes the envelope with the interleaved layout, calls `/stripe/add`, streams the n pieces, and waits for the n accept receipts. It then computes S, stores the stripe record, keys the encryption parameters by S, records the location of each piece, and commits the catalog entry.
 
