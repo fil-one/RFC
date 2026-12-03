@@ -104,6 +104,8 @@ The cell size c is the stripe chunk's length divided by k, rounded up, when that
 
 A stripe chunk smaller than k times the cap is coded in a single row, so every data piece holds bytes and the stored size stays at n ÷ k of the stripe chunk, however small it is. The rule is the client's: `/stripe/add` carries the cell size, and the stripe record records it.
 
+The cap trades memory against how many nodes a read touches. The encoder holds one row of n cells, so a 1 MiB cap holds 12 MiB per upload for RS 8+4, and 100 concurrent uploads hold about 1.2 GiB. A larger cell keeps more reads within one piece, so they fetch from fewer nodes, and a smaller one spreads even short reads across all k data pieces. HDFS uses 1 MiB cells for the same layout. The cap is a starting point: measuring reads with 1 MiB and 4 MiB cells decides whether it changes, and Ingot can bound memory by limiting how many stripes it uploads at once.
+
 ### The short last row
 
 The last row may be short. Its data cells keep their real lengths, and bytes past the end of the stripe chunk count as zeros when parity is computed. Each parity cell in the last row is as long as the row's longest data cell. No padding is stored.
