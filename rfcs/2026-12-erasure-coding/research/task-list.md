@@ -10,8 +10,9 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Store each stripe record as a block in the catalog blockstore, linked from the stripe extent by S, so it ships with the catalog segments.
 - Read path: load the stripe record from the catalog blockstore, map the plaintext range onto the envelope and then onto at most one range in each data piece, and fetch them in parallel. When a data piece fails, fetch parity for only the rows it covers and decode. Check whole pieces against their digests, and rely on the envelope's GCM tags for ranges.
 - Delete path: call `/stripe/remove` wherever a body is retired today (version delete, overwrite, abort, bucket delete).
-- Ship catalog CAR segments and their index blobs as plain blobs in the MVP, as today.
+- Ship catalog CAR segments and their index blobs as copies, whatever their size.
 - A scheme setting: when set, every new write in the region is coded; when unset, writes stay plain blobs.
+- Store stripe chunks under 5 MiB with the copies scheme: send the bytes to each of the c nodes, and read from any one copy. With the scheme setting on, call `/stripe/add` for everything and never `/blob/add`.
 - When a node cannot be reached, fail the S3 write so the S3 client retries.
 - When `/stripe/add` fails with `NoRoutingPolicy` or `InsufficientFailureDomains`, fail the S3 write and report a configuration error: the region's scheme and the space's routing policy do not fit.
 - Count logical stored bytes added and removed per space and hour, and report them with `/s3/usage/report`, which already carries decoded egress. Logical bytes are the S3 object size of every version, plus multipart parts from upload until they are replaced, left out at Complete or aborted, as AWS bills them. Count them for every bucket, whatever the scheme, never piece bytes.
@@ -21,8 +22,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 
 - `/stripe/add`:
   - validate the scheme and its parameters, the stripe chunk size, the digest code, the nonce and the space's policy, with the error names in the RFC
-  - place n digest-less allocations by the placement rule, with each allocation's cause the `/stripe/add` task link
-  - count each allocation against the space's limits as a `/blob/add` would
+  - place n digest-less allocations by the placement rule (c copies in c separate domains for the copies scheme), with each allocation's cause the `/stripe/add` task link
   - derive one put key for the stripe from the `/stripe/add` task link, as in the trailer hash RFC
   - collect the concluded receipts
   - once all n pieces are accepted, encode the stripe record and store it
@@ -38,13 +38,14 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Capability definitions for `/stripe/add` and `/stripe/remove`, with the scheme union in the arguments and a list of accept promises in the receipt.
 - A failure domain path in the routing policy candidate, and a spread level in the `/routing/put` arguments.
 - A `stored` list in the `/s3/usage/report` arguments: logical bytes added and removed per space and hour, tuple encoded like the object counts, as totals that only grow.
-- The stripe record type: a keyed union with one arm per scheme, generated with cbor-gen, decoded through a wrapper that fails on unknown keys, and S computed as its DAG-CBOR CID.
+- The stripe record type: a keyed union with one arm per scheme, Reed-Solomon and copies (one digest and the number of copies), generated with cbor-gen, decoded through a wrapper that fails on unknown keys, and S computed as its DAG-CBOR CID.
 - The coding library, as a package such as `libforge/stripe`: streaming interleaved encode, piece lengths for the short last row, range-read planning, degraded decode, and the cell size rule.
 
 ## piri
 
 - No protocol changes for the MVP.
-- Confirm digest-less allocate, PUT and accept at every piece size, including pieces of a few hundred bytes.
+- Test digest-less allocate, PUT, accept and aggregation end to end for blobs of 1 byte and of a few hundred bytes, the sizes of the smallest copies. The code has no minimum size, and nothing tests it.
+- Regions that code need a piri that includes #259, which lets the piece commitment cover blobs under 65 bytes.
 - Fix piece removals that revert on chain ([FIL-1657](https://linear.app/filecoin-foundation/issue/FIL-1657)).
 - Run with the 8 MiB aggregation threshold ([FIL-1656](https://linear.app/filecoin-foundation/issue/FIL-1656)). Not needed for the MVP, but needed before the compaction cost of small pieces can be measured.
 
@@ -68,7 +69,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 
 ## forge-perf
 
-- Throughput on many small objects, which decides when copies or inline objects are worth building.
+- Throughput on many small objects, which decides when inline objects are worth building.
 - Read cost of 1 MiB cells against 4 MiB cells.
 - Degraded-read latency.
 - The cost of compacting aggregates as small pieces are removed.
@@ -76,14 +77,6 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 ## ucan-protocol-specs
 
 - `/stripe/add`, `/stripe/remove`, the stripe record, the failure domain path and spread level in the routing spec, and stored bytes in the usage report, once the implementation has landed.
-
-## Fast follow: copies for blobs below the coding threshold
-
-- libforge: a copies arm of the stripe record, holding one digest and the number of copies.
-- ingot: write blobs under 5 MiB with the copies scheme, sending the bytes to each of the c nodes, and read from any one copy.
-- ingot: ship catalog segments and their index blobs as copies, whatever their size.
-- sprue: place 3 copies in separate enclosures. Recording pieces against the stripe already lets one digest sit at several nodes.
-- forge-perf: compare small-object throughput with the MVP's coded small blobs.
 
 ## For the repair RFC
 
@@ -94,8 +87,3 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 
 - indexing-service. Ingot reads through its own location table. *Later:* the stripe record in the index.
 - guppy. *Later:* a client of the shared coding library.
-
-## Checks before implementation
-
-- Whether sprue has per-space limits that allocations count against. The RFC's security section assumes it does.
-- Whether Ingot's encryption envelope works for stripe chunks of about 2 GiB, where blobs today are at most about 254 MiB.

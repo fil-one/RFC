@@ -12,7 +12,7 @@ The [staged plan for erasure coding](https://github.com/fil-one/RFC/pull/39) set
 
 This RFC specifies the protocol and the first implementation for that stage. It adds two commands to the upload service, `/stripe/add` and `/stripe/remove`, and leaves the blob protocol on the storage nodes as it is. Each piece of a stripe is an ordinary blob, uploaded without a known digest as the [trailer hash RFC] allows, and accepted by its storage node as any blob is. The upload service records which pieces form a stripe, places them across failure domains, and identifies the stripe by the digest of a small record listing its pieces.
 
-Erasure coding is switched on for a whole region at a time. Where it is on, Ingot codes every object it stores, using systematic Reed-Solomon with 8 data pieces and 4 parity pieces. This stores 1.5 times the data and survives the loss of any 4 pieces, so three pieces in each of four enclosures survive losing an enclosure and one more piece.
+Erasure coding is switched on for a whole region at a time. Where it is on, Ingot stores everything as stripes. Data of 5 MiB and above is coded, using systematic Reed-Solomon with 8 data pieces and 4 parity pieces. This stores 1.5 times the data and survives the loss of any 4 pieces, so three pieces in each of four enclosures survive losing an enclosure and one more piece. Smaller data is stored as 3 full copies in 3 enclosures.
 
 The code and its parameters can change as measurements, network layouts and requirements do. Every stripe records the scheme it was written with, so a new scheme applies to new writes and existing stripes stay readable.
 
@@ -102,7 +102,11 @@ A read of a byte range maps to at most one contiguous range in each data piece.
 
 The cell size c is the stripe chunk's length divided by k, rounded up, when that is less than the cap, and the cap otherwise. The cap is 1 MiB.
 
-A stripe chunk smaller than k times the cap is coded in a single row, so every data piece holds bytes and the stored size stays at n ÷ k of the stripe chunk, however small it is. The rule is the client's: `/stripe/add` carries the cell size, and the stripe record records it.
+A stripe chunk smaller than k times the cap is coded in a single row, so the stored size stays at n ÷ k of the stripe chunk, however small it is.
+
+A stripe chunk can be coded only when every data piece gets at least one byte, which is when (k − 1) × c is less than its length. A shorter one would leave data pieces empty, and an empty piece cannot be allocated, so `/stripe/add` refuses it. This affects only stripe chunks of (k − 1)² bytes or fewer, 49 bytes for k = 8. Ingot stores stripe chunks that small as [copies](#small-data).
+
+The rule is the client's: `/stripe/add` carries the cell size, and the stripe record records it.
 
 The cap trades memory against how many nodes a read touches. The encoder holds one row of n cells, so a 1 MiB cap holds 12 MiB per upload for RS 8+4, and 100 concurrent uploads hold about 1.2 GiB. A larger cell keeps more reads within one piece, so they fetch from fewer nodes, and a smaller one spreads even short reads across all k data pieces. HDFS uses 1 MiB cells for the same layout. The cap is a starting point: measuring reads with 1 MiB and 4 MiB cells decides whether it changes, and Ingot can bound memory by limiting how many stripes it uploads at once.
 
@@ -195,7 +199,7 @@ The invocation MUST fail with:
 
 1. `UnsupportedScheme` if the scheme key is not one the upload service supports.
 1. `InvalidScheme` if k or m is less than 1, if k + m is greater than 256 (the limit for GF(2^8)), if `copies` is less than 1, or if the cell size is less than 1.
-1. `InvalidSize` if `size` is 0. A zero-byte body has no stripe.
+1. `InvalidSize` if `size` is 0, or if a Reed-Solomon scheme would leave any data piece empty. A zero-byte body has no stripe, and data too short to code is stored as copies.
 1. `PieceTooLarge` if the largest piece would exceed the largest blob the storage nodes accept.
 1. `UnsupportedDigestCode` if `digestCode` is not SHA2-256 (`0x12`). Implementations MUST support SHA2-256.
 1. `NoRoutingPolicy` if the space has no routing policy.
@@ -311,13 +315,15 @@ Ingot's scheme and the space's routing policy are set separately, and nothing ch
 
 Today Ingot splits any body larger than its `max_blob_size` setting into several blobs. The setting defaults to just under the largest blob a storage node accepts, 266,338,304 bytes (about 254 MiB), leaving room for the encryption envelope. The limit exists because storage nodes build each blob's piece commitment in memory, and may rise if they learn to build it as a stream.
 
-Ingot cuts each PutObject body or multipart part into stripe chunks of k × `max_blob_size`, just under 2 GiB of plaintext for RS 8+4, so each piece of a full stripe chunk fits on a node, and stripe chunks grow if the limit rises. A 5 GiB part becomes 3 stripes and 36 pieces. Pieces of a full stripe chunk are large enough to be removed from the chain in one step, and only the last stripe chunk of a body is smaller.
+Ingot cuts each PutObject body or multipart part into the largest stripe chunks whose pieces each fit on a node. That is k × `max_blob_size`, just under 2 GiB of plaintext for RS 8+4, and stripe chunks grow if the limit rises. The size holds while the storage node limit is a whole number of cells, as 254 MiB is with 1 MiB cells. With a cell size that does not divide the limit, such as 4 MiB, the first data pieces take a full cell in the last row and pass the limit, so the stripe chunk has to be smaller. A 5 GiB part becomes 3 stripes and 36 pieces. Pieces of a full stripe chunk are large enough to be removed from the chain in one step, and only the last stripe chunk of a body is smaller.
 
-Each multipart part is coded on its own. S3 parts are at least 5 MiB, except the last, so every part is coded whatever part size the client chooses.
+Each multipart part is stored on its own. S3 parts are at least 5 MiB, except the last, so every part but a short last one is coded, whatever part size the client chooses.
+
+A stripe chunk under 5 MiB is stored with the copies scheme, as [Small data](#small-data) describes. Ingot calls `/stripe/add` for everything it stores, and never `/blob/add`.
 
 Ingot encrypts each stripe chunk before coding it, exactly as it encrypts a blob today, and codes the whole envelope. Coding the ciphertext means storage nodes only ever hold encrypted bytes, and **repair can rebuild a piece from k others without the content key**.
 
-For each stripe chunk Ingot encrypts the bytes, codes the envelope with the interleaved layout, calls `/stripe/add`, streams the n pieces, and waits for the n accept receipts. It then computes S, stores the stripe record, keys the encryption parameters by S, records the location of each piece, and commits the catalog entry.
+For each stripe chunk Ingot encrypts the bytes, codes the envelope with the interleaved layout, calls `/stripe/add`, streams the n pieces, and waits for the n accept receipts. With the copies scheme there is no coding, and Ingot streams the envelope to each of the c nodes. It then computes S, stores the stripe record, keys the encryption parameters by S, records the location of each piece, and commits the catalog entry.
 
 ### The catalog
 
@@ -329,6 +335,8 @@ A ranged read finds the stripes that cover the range from their offsets and load
 
 When a data piece fails (an error, a timeout or a failed check), the reader fetches parity only for the rows the failed piece covers, decodes those rows, and trims the result. A healthy read fetches no parity.
 
+A stripe stored as copies is read from any one copy, as a blob is today. When that copy fails, the reader tries another.
+
 A piece digest covers the whole piece, so a range read cannot check what it fetched against the digest unless it fetches the whole piece. Range reads of plain blobs have the same limit today. Ingot's envelope carries a GCM tag for each encryption chunk, so altered bytes fail to decrypt.
 
 ### Removing
@@ -337,7 +345,7 @@ Ingot calls `/stripe/remove` wherever it releases a blob today: overwrites, vers
 
 ### Catalog shipments
 
-Ingot's catalog segments and their index blobs stay plain blobs in the first implementation. With the copies scheme they are stored as copies, whatever their size. Each copy holds the whole segment under its own digest, so the existing lookup from a catalog block to a byte range inside a segment works unchanged, and reading a segment needs no stripe record. A full 64 MiB segment is then stored three times.
+Ingot's catalog segments and their index blobs are stored as copies, whatever their size. Each copy holds the whole segment under its own digest, so the existing lookup from a catalog block to a byte range inside a segment works unchanged, and reading a segment needs no stripe record. A full 64 MiB segment is then stored three times.
 
 ## Accounting
 
@@ -368,9 +376,11 @@ Logical bytes are the S3 object size, as AWS bills it. Every version counts, fro
 
 ## Small data
 
-The first implementation codes every body, whatever its size. A small stripe chunk gets small cells by the cell size rule, so a 100 KiB body is stored as twelve pieces of about 12.5 KiB. Small pieces are folded into the storage nodes' shared on-chain aggregates, as small blobs are, so each removal costs a compaction of its aggregate.
+Stripe chunks under 5 MiB are stored as 3 full copies in 3 different enclosures, through `/stripe/add` with `/stripe/copies/0`. Three copies survive losing two enclosures, and serve any range from one copy without decoding. A small body then costs 3 allocations where coding it would cost 12. 5 MiB is the smallest S3 part other than the last, so multipart objects are coded whatever their part size.
 
-The copies scheme follows closely. Blobs under 5 MiB are stored as 3 full copies in 3 different enclosures, through `/stripe/add` with `/stripe/copies/0`. Three copies survive losing two enclosures, and serve any range from one copy without decoding. 5 MiB is the smallest S3 part other than the last, so multipart objects are coded whatever their part size.
+The threshold is Ingot's. The upload service accepts either scheme at any size, and refuses only a Reed-Solomon stripe too short to give every data piece a byte.
+
+Small copies are folded into the storage nodes' shared on-chain aggregates, as small blobs are, so each removal costs a compaction of its aggregate.
 
 ## End-to-end example
 
@@ -579,7 +589,7 @@ The upload service deletes the record and releases the three pieces from their n
 1. Local and development stacks: enough storage nodes for a smaller scheme, such as RS 4+2, each given its own enclosure in the policy.
 1. A region that codes: failure domain paths in its provider's policy, then the scheme setting in Ingot.
 
-The storage nodes need no protocol change. They must accept digest-less allocations at every piece size, including pieces of a few hundred bytes, and removals of pieces folded into aggregates must succeed on chain.
+The storage nodes need no protocol change. They must accept digest-less allocations at every piece size, down to a single byte, and removals of pieces folded into aggregates must succeed on chain.
 
 ## Security considerations
 
@@ -589,7 +599,7 @@ The upload service computes S only from digests the storage nodes verified. A cl
 
 A reader checks the stripe record against S, and each fetched piece against its digest when it fetches the whole piece, or through the GCM tags of Ingot's encryption envelope when it fetches a range.
 
-One `/stripe/add` makes up to 256 allocations. The upload service counts each allocation against the space's limits as it would a `/blob/add`.
+One `/stripe/add` makes up to 256 allocations. The upload service sets no limit on a space's allocations, for blobs or for stripes. As with `/blob/add`, the invocation must be authorized and the space provisioned.
 
 Failure domain paths are set by the policy's manager. A node cannot place itself in a different enclosure to attract pieces, which matters more once operators are untrusted.
 
@@ -643,18 +653,17 @@ The [survey](./2026-12-erasure-coding/research/erasure-coding-survey.md) behind 
 ## Future work
 
 - **Repair**, in its own RFC: how a lost or wrong piece is found, who rebuilds it, proactive checks of pieces, degraded reads reported as hints, balancing, and how Ingot learns that a piece has moved.
-- **Copies** for blobs under 5 MiB and for catalog shipments.
 - **Very small objects stored in the catalog**, in an inline extent holding the encrypted envelope.
 - **BLAKE3 piece digests** with a Bao outboard, so a range read can check what it fetched.
 - **Steering retries** away from a node one client cannot reach, and replacing one slot's allocation within an add.
-- **Re-encoding**, when a bucket moves to a tier that survives a site, or to replace small stripes if compaction proves costly. It writes a new stripe, updates the catalog and removes the old stripe.
+- **Re-encoding**, when a bucket moves to a tier that survives a site. It writes a new stripe, updates the catalog and removes the old stripe.
 - **Several stripes in one `/stripe/add`**, if one call per stripe chunk proves costly.
 
 ## Measurements
 
 - Read latency of the interleaved layout with 1 MiB cells against 4 MiB cells, compared with today's blob reads.
 - Degraded read latency.
-- Throughput on many small objects, which is the baseline for copies and inline objects.
+- Throughput on many small objects, which decides whether inline objects are worth building.
 - The cost of compacting aggregates as pieces are removed.
 
 [trailer hash RFC]: ./2026-09-trailer-hash.md
