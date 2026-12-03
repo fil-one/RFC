@@ -125,11 +125,11 @@ The stripe record is a keyed union: a single-entry CBOR map whose key names the 
 
 ```ipldsch
 type StripeRecord union {
-  | RSStripe     "/stripe/rs/0"
-  | CopiesStripe "/stripe/copies/0"
+  | ReedSolomonStripe "/stripe/rs/0"
+  | CopiesStripe      "/stripe/copies/0"
 } representation keyed
 
-type RSStripe struct {
+type ReedSolomonStripe struct {
   size     Int          # length of the stripe chunk in bytes, after encryption
   k        Int          # data pieces; m is the length of pieces less k
   cellSize Int
@@ -168,11 +168,11 @@ type AddArguments struct {
 }
 
 type Scheme union {
-  | RSScheme     "/stripe/rs/0"
-  | CopiesScheme "/stripe/copies/0"
+  | ReedSolomonScheme "/stripe/rs/0"
+  | CopiesScheme      "/stripe/copies/0"
 } representation keyed
 
-type RSScheme struct {
+type ReedSolomonScheme struct {
   k        Int
   m        Int
   cellSize Int
