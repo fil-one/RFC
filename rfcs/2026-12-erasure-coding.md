@@ -1,0 +1,714 @@
+# RFC: Erasure Coding
+
+Status: Experimental
+
+## Authors
+
+- [Alan Shaw](https://github.com/alanshaw)
+
+## Motivation
+
+The [staged plan for erasure coding](https://github.com/fil-one/RFC/pull/39) sets out how Forge moves from data protected by ZFS inside one disk enclosure to data that survives losing an enclosure, then a data center, then a region. Stage 2 is the first stage that codes data: a stripe of pieces spread across the enclosures of one site, so that losing a whole enclosure loses nothing.
+
+This RFC specifies the protocol and the first implementation for that stage. It adds two commands to the upload service, `/stripe/add` and `/stripe/remove`, and leaves the blob protocol on the storage nodes as it is. Each piece of a stripe is an ordinary blob, uploaded without a known digest as the [trailer hash RFC] allows, and accepted by its storage node as any blob is. The upload service records which pieces form a stripe, places them across failure domains, and identifies the stripe by the digest of a small record listing its pieces.
+
+Erasure coding is switched on for a whole region at a time. Where it is on, Ingot stores everything as stripes. Data of 5 MiB and above is coded, using systematic Reed-Solomon with 8 data pieces and 4 parity pieces. This stores 1.5 times the data and survives the loss of any 4 pieces, so three pieces in each of four enclosures survive losing an enclosure and one more piece. Smaller data is stored as 3 full copies in 3 enclosures.
+
+The code and its parameters can change as measurements, network layouts and requirements do. Every stripe records the scheme it was written with, so a new scheme applies to new writes and existing stripes stay readable.
+
+Repair is the subject of a separate RFC. This one fixes what repair builds on.
+
+## Terms
+
+- **Stripe chunk:** the bytes coded into one stripe. Ingot cuts each object body or multipart part into stripe chunks, as it cuts bodies into blobs today.
+- **Piece:** one of the n blobs a stripe chunk is coded into: k data pieces holding the stripe chunk's bytes, and m parity pieces computed from them.
+- **Cell:** the run of bytes dealt to one data piece before moving to the next. A **row** is one cell for each of the n pieces.
+- **Stripe:** the n pieces a stripe chunk is coded into, with their record, as in the staged plan. Systems that cut data into cells, such as HDFS and Ceph, use "stripe" for what this RFC calls a row.
+- **Stripe record:** the record listing a stripe's scheme and the digest of each piece, in slot order.
+- **S:** the CID of the stripe record, which identifies the stripe.
+- **Scheme:** the code and its parameters, such as Reed-Solomon with k = 8 and m = 4. Full copies are a scheme too.
+- **Encryption chunk:** the span of ciphertext covered by one GCM tag in Ingot's encryption envelope. It is unrelated to a stripe chunk.
+
+## Overview
+
+```mermaid
+flowchart TB
+  subgraph catalog["Catalog: one object body"]
+    e1["stripe S1, offset 0"]
+    e2["stripe S2, next stripe chunk"]
+  end
+
+  e1 --> r1["Stripe record S1<br/>RS 8+4, cell size, chunk size<br/>12 piece digests in slot order"]
+  e2 --> r2["Stripe record S2"]
+
+  subgraph encA["Enclosure A"]
+    direction TB
+    p1["piece 1"] ~~~ p2["piece 2"] ~~~ p3["piece 3"]
+  end
+  subgraph encB["Enclosure B"]
+    direction TB
+    p4["piece 4"] ~~~ p5["piece 5"] ~~~ p6["piece 6"]
+  end
+  subgraph encC["Enclosure C"]
+    direction TB
+    p7["piece 7"] ~~~ p8["piece 8"] ~~~ p9["piece 9 (parity)"]
+  end
+  subgraph encD["Enclosure D"]
+    direction TB
+    p10["piece 10 (parity)"] ~~~ p11["piece 11 (parity)"] ~~~ p12["piece 12 (parity)"]
+  end
+
+  r1 --> encA & encB & encC & encD
+
+  classDef parity fill:#fde68a,stroke:#b45309,color:#1f2937
+  class p9,p10,p11,p12 parity
+```
+
+A write cuts the body into stripe chunks, encrypts each one, and codes the encrypted bytes into n pieces. The client calls `/stripe/add`, streams the n pieces to the n nodes the upload service allocated, and concludes the n `/http/put` receipts. Once the n `/blob/accept` receipts come back, the stripe is stored. The client computes S from the piece digests it hashed while streaming, and writes S into its catalog.
+
+A healthy read fetches only data pieces, and only the byte ranges it needs. A read that finds a data piece missing or wrong fetches parity for the rows that piece covers, and decodes.
+
+## Coding a stripe chunk
+
+### The scheme
+
+The scheme for this RFC is systematic Reed-Solomon over GF(2^8). A region that codes uses k = 8 and m = 4. The protocol allows other values, and the stripe record carries them.
+
+The code is defined as follows, and [`klauspost/reedsolomon`] in its default configuration implements it:
+
+- The field is GF(2^8) with the reducing polynomial x^8 + x^4 + x^3 + x^2 + 1 (`0x11D`). Addition is XOR.
+- V is the n × k Vandermonde matrix with V[r][c] = r^c, where r is the row number taken as a field element and 0^0 is 1.
+- The encoding matrix is V multiplied by the inverse of its top k rows. Its top k rows are then the identity, and its last m rows give the parity.
+- Byte j of parity piece p is the sum over the data pieces i of E[k + p][i] × (byte j of data piece i), where E is the encoding matrix.
+
+For RS 8+4 the parity rows of the encoding matrix are, in hex:
+
+```
+1a 84 ba 33 e7 10 c6 27
+84 1a 33 ba 10 e7 27 c6
+ba 33 1a 84 c6 27 e7 10
+33 ba 84 1a 27 c6 10 e7
+```
+
+As a test vector, eight data pieces of four bytes each, holding the bytes `01` to `20` in order (`01020304`, `05060708` and so on to `1d1e1f20`), give the parity pieces `21222399`, `2526272a`, `292a2bd7` and `2d2e2f8e`. An implementation of `/stripe/rs/0` MUST reproduce them.
+
+Systematic means the k data pieces hold the stripe chunk's bytes unchanged, so a healthy read does no decoding. Reed-Solomon stores the least for a given loss tolerance, and survives the loss of any m pieces. Its cost is repair, which reads k pieces to rebuild one, and that cost matters least inside one site. See [Alternatives considered](#other-codes) for the other codes surveyed.
+
+Decoding treats a wrong piece as a missing one. Every piece has a digest, so a reader rejects a wrong piece before decoding.
+
+### The interleaved layout
+
+This layout is usually called striped, after its rows. This RFC calls it interleaved, since a stripe here is the whole set of n pieces. [How Reed-Solomon works](./2026-12-erasure-coding/research/how-reed-solomon-works.md#streaming) compares it with the contiguous layout.
+
+The stripe chunk is dealt out to the k data pieces one cell at a time: the first c bytes to data piece 1, the next c to data piece 2, and so on, returning to data piece 1 after data piece k. Each row of k data cells produces m parity cells, one for each parity piece.
+
+![A stripe chunk of nine and a half cells dealt across four data pieces and two parity pieces, one row at a time](./2026-12-erasure-coding/interleaved-layout.svg)
+
+The diagram shows a stripe chunk of nine and a half cells with RS 4+2. Each row is coded on its own, which is why the encoder needs only one row in memory. The last row is short, as described under [The short last row](#the-short-last-row).
+
+The encoder reads one row at a time, so it holds one row of n cells in memory, 12 MiB for RS 8+4 with 1 MiB cells. All n pieces grow together, and all n uploads run for the whole write.
+
+A byte at offset o in the stripe chunk is at:
+
+- row = o ÷ (k × c)
+- data piece = (o mod (k × c)) ÷ c
+- offset in the piece = row × c + (o mod c)
+
+A read of a byte range maps to at most one contiguous range in each data piece.
+
+### Cell size
+
+The cell size c is the stripe chunk's length divided by k, rounded up, when that is less than the cap, and the cap otherwise. The cap is 1 MiB.
+
+A stripe chunk smaller than k times the cap is coded in a single row. Each parity piece is then one cell long, so the stored size stays within m bytes of n ÷ k of the stripe chunk, however small it is.
+
+A stripe chunk can be coded only when every data piece gets at least one byte, which is when (k − 1) × c is less than its length. A shorter one would leave data pieces empty, and an empty piece cannot be allocated, so `/stripe/add` refuses it. This affects only stripe chunks of (k − 1)² bytes or fewer, 49 bytes for k = 8. Ingot stores stripe chunks that small as [copies](#small-data).
+
+The rule is the client's: `/stripe/add` carries the cell size, and the stripe record records it.
+
+The cap trades memory against how many nodes a read touches. The encoder holds one row of n cells, so a 1 MiB cap holds 12 MiB per upload for RS 8+4, and 100 concurrent uploads hold about 1.2 GiB. A larger cell keeps more reads within one piece, so they fetch from fewer nodes, and a smaller one spreads even short reads across all k data pieces. HDFS uses 1 MiB cells for the same layout. The cap is a starting point: measuring reads with 1 MiB and 4 MiB cells decides whether it changes, and Ingot can bound memory by limiting how many stripes it uploads at once.
+
+### The short last row
+
+The last row may be short. Its data cells keep their real lengths, and bytes past the end of the stripe chunk count as zeros when parity is computed. Each parity cell in the last row is as long as the row's longest data cell. No padding is stored.
+
+Every piece's length follows from the stripe chunk's length L, k and c. With R = L ÷ (k × c) full rows and r = L mod (k × c) bytes in the last row:
+
+- data piece i, counting from 0, is R × c + min(c, max(0, r − i × c)) bytes
+- every parity piece is R × c + min(c, r) bytes
+
+Libraries that need equal-length inputs get the short cells zero-padded in memory, and a decoder trims each rebuilt cell to its computed length.
+
+## The stripe record
+
+### Encoding
+
+The stripe record is a keyed union: a single-entry CBOR map whose key names the scheme and its version, following the pattern Ingot uses for its catalog blocks. Each scheme is one arm. A reader MUST decode through a wrapper that fails when no known key is present, so a record in a format the reader does not know fails to decode instead of decoding as empty.
+
+```ipldsch
+type StripeRecord union {
+  | ReedSolomonStripe "/stripe/rs/0"
+  | CopiesStripe      "/stripe/copies/0"
+} representation keyed
+
+type ReedSolomonStripe struct {
+  size     Int          # length of the stripe chunk in bytes, after encryption
+  k        Int          # data pieces; m is the length of pieces less k
+  cellSize Int
+  pieces   [Multihash]  # piece digests in slot order, data then parity
+}
+
+type CopiesStripe struct {
+  size   Int        # length of the blob in bytes, after encryption
+  digest Multihash
+  copies Int        # c, one slot for each copy
+}
+
+# A multihash: the hash function's code, the digest length and the digest.
+type Multihash bytes
+```
+
+The record is encoded as DAG-CBOR. S is the CID of the encoded record, with the DAG-CBOR codec and a SHA2-256 multihash, and covers the union key. Two parties that encode the same record get the same S.
+
+The record holds nothing that can change after it is written. It does not contain S, and it does not say where pieces are stored, because repair and balancing move pieces without changing S.
+
+### What a version pins
+
+A version of an arm pins everything needed to reproduce every piece byte for byte, so that repair can rebuild a piece identical to the one lost. For `/stripe/rs/0` that is the field and its polynomial, the encoding matrix, the interleaved layout, the cell order within a row and the short last row. Changing any of them is a new version, and readers support each version they may find.
+
+### Where the record is kept
+
+The upload service stores each stripe record when the last piece is accepted, as the system of record for repair. Ingot also stores each record in its catalog block store, as a block the catalog entry links to by S. Ingot has the record in hand when it writes, so the read path never fetches a record from the upload service, and the record ships with Ingot's catalog segments. DAG-CBOR gives every record one encoding, and the record is content addressed by it, so the two copies cannot disagree.
+
+## `/stripe/add`
+
+An authorized agent MAY invoke `/stripe/add` on a space to store a chunk of data as a stripe. The receipt and its container carry the n allocations, `/http/put` tasks and `/blob/accept` tasks, one for each slot, as `/blob/add` carries one of each.
+
+### Arguments
+
+```ipldsch
+type AddArguments struct {
+  scheme     Scheme  # the scheme and its parameters
+  size       Int     # length of the stripe chunk in bytes, after encryption
+  digestCode Int     # multihash code every piece is hashed with
+}
+
+type Scheme union {
+  | ReedSolomonScheme "/stripe/rs/0"
+  | CopiesScheme      "/stripe/copies/0"
+} representation keyed
+
+type ReedSolomonScheme struct {
+  k        Int
+  m        Int
+  cellSize Int
+}
+
+type CopiesScheme struct {
+  copies Int
+}
+```
+
+The scheme arm carries every field of the matching stripe record arm except the piece digests. The upload service computes each piece's length from `size` and the scheme, so it can make digest-less allocations before any byte is sent.
+
+The invocation MUST contain a unique nonce. The `/http/put` key is derived from the task link, as in the trailer hash RFC, and two stripe chunks of the same size and scheme would otherwise share it. An invocation without a nonce MUST fail with the error name `MissingNonce`.
+
+The invocation MUST fail with:
+
+1. `UnsupportedScheme` if the scheme key is not one the upload service supports.
+1. `InvalidScheme` if k or m is less than 1, if k + m is greater than 256 (the limit for GF(2^8)), if `copies` is less than 1 or greater than 256, or if the cell size is less than 1.
+1. `InvalidSize` if `size` is 0, or if a Reed-Solomon scheme would leave any data piece empty. A zero-byte body has no stripe, and data too short to code is stored as copies.
+1. `PieceTooLarge` if the largest piece would exceed the largest blob the storage nodes accept.
+1. `UnsupportedDigestCode` if `digestCode` is not SHA2-256 (`0x12`). Implementations MUST support SHA2-256.
+1. `NoRoutingPolicy` if the space has no routing policy.
+1. `InsufficientFailureDomains` if the space's routing policy cannot satisfy the [placement rule](#placement).
+
+The upload service does not check the cell size rule. It checks only that the pieces fit.
+
+### Allocations, puts and accepts
+
+The upload service chooses n storage nodes by the [placement rule](#placement) and invokes `/blob/allocate` on each, without a digest, with `blob.digestCode` and the slot's piece length as `blob.size`, as the trailer hash RFC specifies. The `cause` of every allocation is the `/stripe/add` task link.
+
+All n `/http/put` tasks share one subject: the [`did:key`] of the Ed25519 key whose seed is the last 32 bytes of the multihash of the `/stripe/add` task link. The tasks differ by the allocation each names in `destination`. No two slots of a stripe are allocated on the same node.
+
+Each `/blob/accept` task is built as the trailer hash RFC specifies for a digest-less blob, and takes its digest from the `/http/put` receipt of its slot.
+
+### Receipt
+
+```ipldsch
+type AddOK struct {
+  site [Promise]  # one await/ok promise on each /blob/accept task, in slot order
+}
+```
+
+The container carries the n `/blob/allocate` invocations and receipts and the n `/http/put` and `/blob/accept` invocations.
+
+### Completing the stripe
+
+The client streams each piece to its slot's address, hashing it as it sends, and concludes each `/http/put` receipt with `/ucan/conclude`, as for a digest-less blob. The `/blob/accept` receipts come back in the `/ucan/conclude` responses.
+
+When the last of the n pieces is accepted, the upload service encodes the stripe record from the accepted digests in slot order, computes S, and stores the record. Every digest in it is one a storage node computed and verified, so nothing in the record rests on the client's word.
+
+A copies stripe has one digest, so its slots must all be accepted with the same digest. If they differ, the client sent different bytes to different nodes, and no record can describe the result. The upload service then treats the stripe as [incomplete](#incomplete-stripes) without waiting for the deadline: it releases the accepted pieces and deletes the pending record. The client compares the digests in the accept receipts with its own, as it does for every piece, and fails the write.
+
+The client learns the stripe is complete from the n `/blob/accept` receipts. It already holds every digest, because it hashed every piece as it sent it, so it computes S itself and needs nothing more from the upload service. The write is complete only when all n pieces are accepted. If any upload fails, the client fails the write, and the S3 client retries it. The retry is a new `/stripe/add`, and the upload service chooses its nodes afresh.
+
+### A stripe the space already holds
+
+S follows from the scheme, the size and the piece digests, so the same bytes stored twice with the same scheme give the same S. This happens with data stored without encryption. An encrypted envelope differs on every write.
+
+When a stripe completes with an S the space already holds, the upload service keeps the record and placement it has, and stores neither again. A new piece on a node that already holds the same digest for that stripe is the same claim on that node, and stays. Every other new piece is a second copy of bytes the space already stores, and the upload service releases it from its node, subject to the reference count. The space holds S once, however many times it was added, and one `/stripe/remove` removes it.
+
+For one S in one space, the upload service completes a stripe and removes it one at a time. A stripe that completes after a removal of S is stored afresh, and keeps all its pieces.
+
+A client that writes the same bytes while it removes them has to order the two itself. If a write of S completes just before a removal of S that was decided earlier, the upload service drops the new pieces and then removes the old ones, and the write is left with nothing. Ingot's rule is under [Removing](#removing).
+
+The client's accept receipts for the released pieces name locations that no longer hold them. A client treats the locations it was given as hints, as Ingot does under [Writing](#writing).
+
+### Incomplete stripes
+
+A stripe whose pieces are not all accepted never completes, and has no S. Its pending record takes as its deadline the latest expiry of its allocations, plus a short grace period for accepts in flight. At the deadline, if fewer than n pieces are accepted, the upload service releases the accepted pieces from their nodes, as `/stripe/remove` would, and deletes the pending record. Pieces never accepted expire with their allocations. There is no `/stripe/abort`.
+
+### Keeping pieces apart from blobs
+
+Pieces are not the space's blobs. When a concluded `/http/put` resolves to an allocation whose `cause` is a `/stripe/add` task, the upload service records the accepted piece against that stripe and does not list it in the space. `/blob/remove` with a piece's digest does nothing to the stripe, and a client cannot remove a single piece.
+
+A storage node keeps one claim for each digest and space. Two things in one space can rely on the same claim on the same node: a plain blob with the same bytes as a piece, or two stripes that share a piece. The upload service counts references for each space, node and digest across the space's blobs and the pieces of its stripes, and releases a node's claim only when nothing else in the space refers to it. The storage nodes do not change.
+
+## `/stripe/remove`
+
+An authorized agent MAY invoke `/stripe/remove` on a space to remove a stripe.
+
+```ipldsch
+type RemoveArguments struct {
+  stripe Link  # S
+}
+
+type RemoveOK struct {}
+```
+
+The upload service deletes the stripe record from the space and releases each piece's claim on its node, subject to the reference count. The nodes delete the bytes afterwards, as they do for removed blobs.
+
+The command is idempotent. Removing a stripe the space does not hold, or has already removed, succeeds. A successful receipt is final, as a `/blob/remove` receipt is: afterwards the space holds no stripe S.
+
+An incomplete stripe cannot be removed with this command, because it has no S. The deadline above removes it.
+
+## Placement
+
+### Failure domains
+
+A storage node's place in the failure domains is a property of its candidate entry in a [routing policy]. The policy's manager sets it, so the upload service does not rely on a node's own account of where it is.
+
+This RFC changes the arguments of `/routing/put` in the [routing protocol]. A candidate, empty today, gains a `path`, and the policy gains a `level`:
+
+```ipldsch
+type PutArguments struct {
+  candidates CandidateSet
+  level      optional Int  # the path level stripes are spread across
+}
+
+# The candidate set of a routing policy, keyed by storage node DID.
+type CandidateSet { DID: Candidate }
+
+type Candidate struct {
+  path optional [String]  # region, site, enclosure, disk, widest first
+}
+
+type DID string
+```
+
+The `path` names the node's region, site, enclosure and disk, in that order. Recording every level now lets a later stage spread across sites or regions without collecting new labels. A node that moves is one `/routing/put` with its new path, and a node in two policies may carry a different path in each, since a stripe is placed within one policy.
+
+The policy's `level` names how widely its stripes are spread: index 2, the enclosure, for stage 2, and index 1, the site, once stripes span data centers.
+
+When a policy sets a `level`, every candidate needs a `path` that reaches it. A `/routing/put` MUST fail with the error name `InvalidPath` if it sets a `level` and any candidate has no `path`, or a `path` with no entry at that index. A policy without a `level` stores no stripes, and its candidates need no `path`.
+
+### The placement rule
+
+The upload service places a stripe within the space's routing policy so that:
+
+- no two pieces are on the same node
+- no failure domain at the policy's level holds more than m pieces
+- pieces are spread across the domains as evenly as they allow
+
+For RS 8+4 across enclosures this means at most 4 pieces to an enclosure, and 3 to each of four enclosures when four are available. Losing any one enclosure then leaves at least 8 pieces. Copies go to c different domains.
+
+If the policy has fewer than ⌈n ÷ m⌉ domains at its level, or fewer than c for copies, `/stripe/add` fails with `InsufficientFailureDomains`. A stripe placed with less spread could not survive the loss its region is meant to survive, and nothing would show it. Failing shows the setup error on the first write.
+
+Placement is recorded. The upload service records the node of each slot when it allocates, and only the upload service changes placement, through repair or balancing. Ingot keeps the location of each piece it writes, from the accept receipts, as a cache.
+
+## Ingot
+
+### Which regions code
+
+Ingot codes when its scheme setting is set, which makes every new write in its region a stripe. Without the setting, writes stay plain blobs, as today. There is no per-bucket choice: each region stores data one way, as the staged plan has it, and an S3 request has nowhere to carry one.
+
+Ingot's scheme and the space's routing policy are set separately, and nothing checks that they fit until a write. Sprue refuses `/stripe/add` with `NoRoutingPolicy` or `InsufficientFailureDomains` before it allocates anything, so a mismatch fails the S3 write with no bytes uploaded, and Ingot reports it as a configuration error.
+
+### Writing
+
+Today Ingot splits any body larger than its `max_blob_size` setting into several blobs. The setting defaults to just under the largest blob a storage node accepts, 266,338,304 bytes (about 254 MiB), leaving room for the encryption envelope. The limit exists because storage nodes build each blob's piece commitment in memory, and may rise if they learn to build it as a stream.
+
+Ingot cuts each PutObject body or multipart part into the largest stripe chunks whose pieces each fit on a node. That is k × `max_blob_size`, just under 2 GiB of plaintext for RS 8+4, and stripe chunks grow if the limit rises. The size holds while the storage node limit is a whole number of cells, as 254 MiB is with 1 MiB cells. With a cell size that does not divide the limit, such as 4 MiB, the first data pieces take a full cell in the last row and pass the limit, so the stripe chunk has to be smaller. A 5 GiB part becomes 3 stripes and 36 pieces. Pieces of a full stripe chunk are large enough to be removed from the chain in one step, and only the last stripe chunk of a body is smaller.
+
+Each multipart part is stored on its own. S3 parts are at least 5 MiB, except the last, so every part but a short last one is coded, whatever part size the client chooses.
+
+A stripe chunk under 5 MiB is stored with the copies scheme, as [Small data](#small-data) describes. Ingot calls `/stripe/add` for everything it stores, and never `/blob/add`.
+
+Ingot encrypts each stripe chunk before coding it, exactly as it encrypts a blob today, and codes the whole envelope. Coding the ciphertext means storage nodes only ever hold encrypted bytes, and **repair can rebuild a piece from k others without the content key**.
+
+For each stripe chunk Ingot encrypts the bytes, codes the envelope with the interleaved layout, calls `/stripe/add`, streams the n pieces, and waits for the n accept receipts. With the copies scheme there is no coding, and Ingot streams the envelope to each of the c nodes. It then computes S, stores the stripe record, keys the encryption parameters by S, records the location of each piece, and commits the catalog entry.
+
+In a bucket without encryption a write can produce an S the bucket [already holds](#a-stripe-the-space-already-holds). The upload service keeps one placement and releases the pieces of the other, and Ingot cannot tell which, least of all when two identical writes are in flight together. So Ingot keeps every location it has been given for a piece and adds the new ones to them. A reader tries a piece's locations in turn, and forgets one that no longer holds the piece.
+
+### The catalog
+
+A coded body lists its stripes in place of blobs, as a list of S and plaintext offset pairs. A long list continues in extent blocks under a new extent union key, `/stripeextent/0`, next to `/blobextent/0`. A catalog entry says which kind of body it holds, so old manifests decode unchanged and a reader never has to guess what a digest names.
+
+### Reading
+
+A ranged read finds the stripes that cover the range from their offsets and loads each stripe record from the catalog block store. It maps the plaintext range onto the encryption envelope, as it does for a blob today, then maps the envelope range onto each data piece with the formulas under [The interleaved layout](#the-interleaved-layout). It fetches at most one range from each of the k data pieces, in parallel, and reassembles the cells in order.
+
+When a data piece fails (an error, a timeout or a failed check), the reader fetches parity only for the rows the failed piece covers, decodes those rows, and trims the result. A healthy read fetches no parity.
+
+A stripe stored as copies is read from any one copy, as a blob is today. When that copy fails, the reader tries another.
+
+A piece digest covers the whole piece, so a range read cannot check what it fetched against the digest unless it fetches the whole piece. Range reads of plain blobs have the same limit today. Ingot's envelope carries a GCM tag for each encryption chunk, so altered bytes fail to decrypt. A bucket without encryption has no such check on a range, as today.
+
+A failed tag says that some fetched range was wrong, and does not say which piece it came from. When a range fails to decrypt, the reader falls back to whole pieces for that stripe. It fetches a whole piece, checks it against its digest in the stripe record, and treats a piece that fails as missing. Once it holds k pieces that passed, it decodes the rows it needs and decrypts again. The fallback reads up to n whole pieces, and happens only when a node returns wrong bytes.
+
+### Removing
+
+Ingot calls `/stripe/remove` wherever it releases a blob today: overwrites, version and object deletes, multipart aborts and bucket deletes. Two bodies in a bucket can hold the same S, so Ingot counts the bodies that refer to each S, as it counts references to a blob's digest today, and calls `/stripe/remove` when the last one goes.
+
+A write counts as a reference before its stripe exists. Ingot hashes every piece as it streams, and the stripe completes only when Ingot concludes the last `/http/put`, so Ingot knows S before the upload service does. It records a pending reference to S before it concludes the puts, and a removal of S does nothing while any reference remains, pending ones included. For one S, Ingot never concludes a write and runs a removal at the same time. It orders the add and release of a blob's digest in the same way today. It deletes the encryption parameters for S, which makes the stripe's bytes unreadable even before the nodes delete them.
+
+### Catalog shipments
+
+Ingot's catalog segments and their index blobs are stored as copies, whatever their size. Each copy holds the whole segment under its own digest, so the existing lookup from a catalog block to a byte range inside a segment works unchanged, and reading a segment needs no stripe record. A full 64 MiB segment is then stored three times.
+
+## Accounting
+
+Stored bytes are counted _without_ parity or encryption overhead. Egress is the decoded, decrypted bytes served to the S3 client, as `/s3/usage/report` already carries.
+
+Pieces are not listed in the space, so stored bytes cannot be read from the space's blobs. `/s3/usage/report` gains stored bytes, reported as object counts are:
+
+```ipldsch
+type ReportArguments struct {
+  egress  [SpaceEgress]
+  objects [SpaceObjects]
+  stored  [SpaceStored]
+}
+
+type SpaceStored struct {
+  space DID
+  hours [HourStored]
+} representation tuple
+
+type HourStored struct {
+  hour    Int  # start of the hour, Unix seconds
+  added   Int  # logical bytes the space has ever gained
+  removed Int  # logical bytes the space has ever lost
+} representation tuple
+```
+
+Logical bytes are the S3 object size, as AWS bills it. Every version counts, from its commit until its delete. Parts of multipart uploads count from when they are stored until they are replaced, left out at Complete, or aborted, so a completed object's bytes are already counted when Complete runs. Ingot counts every region this way, whatever its scheme, so stored bytes have one source.
+
+## Small data
+
+Stripe chunks under 5 MiB are stored as 3 full copies in 3 different enclosures, through `/stripe/add` with `/stripe/copies/0`. Three copies survive losing two enclosures, and serve any range from one copy without decoding. A small body then costs 3 allocations where coding it would cost 12. 5 MiB is the smallest S3 part other than the last, so multipart objects are coded whatever their part size.
+
+The threshold is Ingot's. The upload service accepts either scheme at any size, and refuses only a Reed-Solomon stripe too short to give every data piece a byte.
+
+Small copies are folded into the storage nodes' shared on-chain aggregates, as small blobs are, so each removal costs a compaction of its aggregate.
+
+## End-to-end example
+
+Alice's space stores a stripe chunk of 3,000,000 bytes with RS 2+1, the kind of scheme a local stack runs. Its routing policy puts three nodes in three enclosures and spreads across enclosures.
+
+The cell size is the stripe chunk's length divided by k, 1,500,000 bytes, which is above the 1 MiB cap, so the cell size is 1,048,576 bytes. A row of data is 2,097,152 bytes, so there is one full row and a last row of 902,848 bytes. Data piece 1 is 1,048,576 + 902,848 = 1,951,424 bytes. The last row's data all falls in data piece 1's cell, so data piece 2 is 1,048,576 bytes. The parity piece is as long as the longest data piece, 1,951,424 bytes.
+
+![The three pieces of the RS 2+1 example drawn to scale, with the range read in step 7 at offset 1,451,424](./2026-12-erasure-coding/example-pieces.svg)
+
+> ℹ️ Note: examples show the invocation payload; the enclosing signed envelope is elided. We use `// "/": "bafy.."` comments to denote the task link of the invocation.
+
+### 1. Client invokes `/stripe/add`
+
+```jsonc
+{ // "/": "bafy..stripeAdd"
+  "iss": "did:key:zIngot",
+  "aud": "did:web:upload.example.com",
+  "sub": "did:key:zAliceSpace",
+  "cmd": "/stripe/add",
+  "args": {
+    "scheme": {
+      "/stripe/rs/0": { "k": 2, "m": 1, "cellSize": 1048576 }
+    },
+    "size": 3000000,
+    "digestCode": 18
+  },
+  "prf": [{ "/": "bafy..dlgAlice" }],
+  "nonce": { "/": { "bytes": "c3RyaXBl" } },
+  "exp": 1735689600
+}
+```
+
+### 2. Upload service allocates the three slots
+
+The upload service resolves the space's routing policy, places one piece in each enclosure, and invokes `/blob/allocate` on each node without a digest. Each allocation carries its slot's piece length and the `/stripe/add` task link as its cause. The allocation for slot 1:
+
+```jsonc
+{ // "/": "bafy..alloc1"
+  "iss": "did:web:upload.example.com",
+  "aud": "did:key:zNodeA",
+  "sub": "did:key:zNodeA",
+  "cmd": "/blob/allocate",
+  "args": {
+    "space": "did:key:zAliceSpace",
+    "blob": { "digestCode": 18, "size": 1951424 },
+    "cause": { "/": "bafy..stripeAdd" }
+  },
+  "prf": [{ "/": "bafy..dlgNodeA" }],
+  "nonce": { "/": { "bytes": "YWxsb2Mx" } },
+  "exp": 1735689600
+}
+```
+
+Slot 2 goes to `did:key:zNodeB` with a size of 1,048,576, and slot 3, the parity piece, to `did:key:zNodeC` with a size of 1,951,424. Each node returns an upload address, as in the trailer hash RFC.
+
+### 3. Upload service builds the put and accept tasks
+
+All three `/http/put` tasks share one subject, the key derived from the `/stripe/add` task link. They differ by the allocation each names. The put for slot 1:
+
+```jsonc
+{ // "/": "bafy..put1"
+  // Ed25519 key derived from the /stripe/add task link
+  "iss": "did:key:zStripe...der",
+  "aud": "did:key:zStripe...der",
+  "sub": "did:key:zStripe...der",
+  "cmd": "/http/put",
+  "args": {
+    "body": { "digestCode": 18, "size": 1951424 },
+    "destination": { "await/ok": { "/": "bafy..alloc1" } }
+  },
+  "meta": {
+    "keys": {
+      "id": "did:key:zStripe...der",
+      "keys": {
+        "did:key:zStripe...der": { "/": { "bytes": "gCY...priv" } }
+      }
+    }
+  },
+  "prf": [],
+  "nonce": { "/": { "bytes": "cHV0MQ" } },
+  "exp": 1735689600
+}
+```
+
+The accept for slot 1 takes its digest from the put's receipt:
+
+```jsonc
+{ // "/": "bafy..accept1"
+  "iss": "did:web:upload.example.com",
+  "aud": "did:key:zNodeA",
+  "sub": "did:key:zNodeA",
+  "cmd": "/blob/accept",
+  "args": {
+    "space": "did:key:zAliceSpace",
+    "blob": { "digestCode": 18, "size": 1951424 },
+    "_put": { "await/ok": { "/": "bafy..put1" } }
+  },
+  "prf": [{ "/": "bafy..dlgNodeA" }],
+  "nonce": { "/": { "bytes": "" } },
+  "exp": 1735689600
+}
+```
+
+### 4. Upload service responds to `/stripe/add`
+
+The receipt lists one promise for each slot's accept, in slot order. The container carries the three allocate invocations and receipts, and the three put and accept invocations.
+
+```jsonc
+{
+  "iss": "did:web:upload.example.com",
+  "aud": "did:web:upload.example.com",
+  "sub": "did:web:upload.example.com",
+  "cmd": "/ucan/assert/receipt",
+  "args": {
+    "ran": { "/": "bafy..stripeAdd" },
+    "out": {
+      "ok": {
+        "site": [
+          { "await/ok": { "/": "bafy..accept1" } },
+          { "await/ok": { "/": "bafy..accept2" } },
+          { "await/ok": { "/": "bafy..accept3" } }
+        ]
+      }
+    }
+  },
+  "iat": 1735689500
+}
+```
+
+### 5. Client streams the pieces and concludes the puts
+
+The client encodes the stripe chunk one row at a time and streams the three pieces to their addresses at once, hashing each as it sends. It issues a receipt for each put with the digest it computed, and concludes each with `/ucan/conclude`. The put receipt for slot 1:
+
+```jsonc
+{
+  "iss": "did:key:zStripe...der",
+  "aud": "did:key:zStripe...der",
+  "sub": "did:key:zStripe...der",
+  "cmd": "/ucan/assert/receipt",
+  "args": {
+    "ran": { "/": "bafy..put1" },
+    "out": {
+      "ok": {
+        "blob": { "digest": { "/": { "bytes": "EiB...p1" } } }
+      }
+    }
+  },
+  "iat": 1735689520
+}
+```
+
+Each node checks the digest it computed against the receipt, accepts the piece, and the `/blob/accept` receipt comes back in the `/ucan/conclude` response.
+
+### 6. The stripe is complete
+
+When the third piece is accepted, the upload service encodes the stripe record from the three accepted digests in slot order and stores it:
+
+```jsonc
+{ // "/": "bafy..S"
+  "/stripe/rs/0": {
+    "size": 3000000,
+    "k": 2,
+    "cellSize": 1048576,
+    "pieces": [
+      { "/": { "bytes": "EiB...p1" } },
+      { "/": { "bytes": "EiB...p2" } },
+      { "/": { "bytes": "EiB...p3" } }
+    ]
+  }
+}
+```
+
+The client holds the same three digests, so it encodes the same record, computes the same S, and writes S into its catalog.
+
+### 7. Reading a range
+
+A read of 1,000 bytes from offset 2,500,000 in the stripe chunk is at row 2,500,000 ÷ 2,097,152 = 1, in data piece (2,500,000 mod 2,097,152) ÷ 1,048,576 = 0, the first data piece, at offset 1 × 1,048,576 + (2,500,000 mod 1,048,576) = 1,451,424. The reader fetches bytes 1,451,424 to 1,452,423 of p1 from `did:key:zNodeA`.
+
+If that fetch fails, the reader needs k = 2 values for each byte position of the range. Data piece 2 has no bytes in the last row, so its share counts as zeros, and the reader fetches the same range from p3, the parity piece, and decodes the row from the two.
+
+### 8. Removing the stripe
+
+```jsonc
+{ // "/": "bafy..stripeRemove"
+  "iss": "did:key:zIngot",
+  "aud": "did:web:upload.example.com",
+  "sub": "did:key:zAliceSpace",
+  "cmd": "/stripe/remove",
+  "args": {
+    "stripe": { "/": "bafy..S" }
+  },
+  "prf": [{ "/": "bafy..dlgAlice" }],
+  "nonce": { "/": { "bytes": "cmVtb3Zl" } },
+  "exp": 1735776000
+}
+```
+
+The upload service deletes the record and releases the three pieces from their nodes, and the receipt's result is an empty map.
+
+## Rollout
+
+1. libforge: the stripe record and command types, the coding package, stored bytes in `/s3/usage/report`, and the candidate path in routing policies.
+1. The upload service: `/stripe/add`, `/stripe/remove`, stripe records and placement, the reference count, the incomplete stripe deadline, and failure domains in routing policies.
+1. Hilt: `/stripe/add` beside `/blob/add` in the catalog write grants, `/stripe/remove` beside `/blob/remove` wherever it is granted, cleanup delegations included, failure domain paths in the admin API that sets a provider's policy, and stored bytes beside object counts.
+1. Ingot: writing, reading and removing stripes, and stored bytes, behind the scheme setting, which is off by default.
+1. Local and development stacks: enough storage nodes for a smaller scheme, such as RS 4+2, each given its own enclosure in the policy.
+1. A region that codes: failure domain paths in its provider's policy, then the scheme setting in Ingot.
+
+The storage nodes need no protocol change. They must accept digest-less allocations at every piece size, down to a single byte, and removals of pieces folded into aggregates must succeed on chain.
+
+## Security considerations
+
+The `/http/put` key of a stripe is derived from the `/stripe/add` task link, so anyone who holds the task link can issue a `/http/put` receipt with a different digest. As in the trailer hash RFC, such a receipt can only make that piece's `/blob/accept` fail with `BlobDigestMismatch`, which fails the write. It cannot make a node commit to data it does not hold.
+
+The upload service computes S only from digests the storage nodes verified. A client that writes a different S into its own catalog can only harm its own reads.
+
+A reader checks the stripe record against S, and each fetched piece against its digest when it fetches the whole piece, or through the GCM tags of Ingot's encryption envelope when it fetches a range.
+
+One `/stripe/add` makes up to 256 allocations. The upload service sets no limit on a space's allocations, for blobs or for stripes. As with `/blob/add`, the invocation must be authorized and the space provisioned.
+
+Failure domain paths are set by the policy's manager. A node cannot place itself in a different enclosure to attract pieces, which matters more once operators are untrusted.
+
+Removing a stripe deletes Ingot's encryption parameters for it, so its bytes are unreadable from that point, whatever the nodes still hold.
+
+## Relation to the staged plan
+
+This RFC departs from the staged plan in four places.
+
+- **The catalog changes.** The plan codes below the blob digest and leaves the catalog unchanged. A coded write has no blob digest, because no party except the client holds the stripe chunk's bytes, so the catalog names each stripe by S.
+- **The stripe record and placement live in the upload service.** The plan keeps them in Ingot's Postgres. Repair has to work without Ingot, so the system of record is the service that places pieces. Ingot keeps its own copy of each record.
+- **`/stripe/add` replaces the multi-blob add.** One `/stripe/add` returns n allocations in one exchange, which is what the [multi-blob add] saves, and it carries the grouping of pieces into a stripe that the plan wanted the multi-blob add to gain.
+- **Multipart parts are coded one at a time.** The plan waits for a run of 64 to 256 MiB of parts and codes the run. Parts arrive out of order and can be replaced after upload, so a run can change after it is coded, and Complete would wait while the last run is coded. Coding each part needs no waiting.
+
+The plan's other decisions are taken as it states them, or left to later stages: failure domains as an ordered path, systematic Reed-Solomon pinned per scheme, re-encoding when a bucket moves to a wider tier, and the durability target for each tier, which product sets before the tier is sold.
+
+## Alternatives considered
+
+### Coding on `/blob/add`
+
+A coded write could stay a blob, named by the digest D of the stripe chunk's bytes, with pieces attached. In a coded write only the client ever holds those bytes, so either the client reports D and nobody can check it, or D is derived from values the storage nodes report about each piece. Every way of deriving it changes the allocation, the storage node's hashing or the accept receipt. A stripe's identity, S, is checkable from what the storage nodes already verify.
+
+### The contiguous layout
+
+Each data piece could hold one contiguous run of the stripe chunk, with parity built up as data passes through, and the parity uploads sent alongside the last data piece. A range read would usually fetch from one piece, close to a blob read today. The cost is holding m pieces of parity in memory, 128 MiB per upload for a 256 MiB stripe chunk with RS 4+2, and uploading data to one node at a time. The contiguous layout is the fallback if measurement shows the interleaved layout's fan-out hurts reads.
+
+### Over-allocation
+
+The client could upload more than n pieces and keep the first n to land, as Storj does. A spare that replaces a failed data piece leaves the stripe written degraded, so every healthy read decodes until repair, and covering data slots means sending data pieces twice. Forge's operators are trusted and close together, so a failed write is retried instead. Over-allocation becomes worth it as the network opens to more operators.
+
+### Aggregating small requests
+
+Several small bodies could share one stripe to reach a minimum size. A request would be acknowledged before its aggregate is full, a catalog entry would name a range inside a stripe, and deleting one body would leave dead bytes until the whole stripe is rewritten. Copies cover small bodies without any of this.
+
+### Records only in the upload service
+
+Ingot could fetch each record from the upload service, through a `/stripe/get` command and a cache. It is a smaller design, but a read whose record is not cached would fail while the upload service is down, and a catalog rebuilt from its shipments would have to fetch every record again.
+
+### Computed placement
+
+Systems such as Ceph and MinIO compute a piece's location from a hash over the cluster map. In a network of independent operators, nodes come and go often enough that every change to the map would move data in bulk. Forge already records placement.
+
+### Hedged reads
+
+A reader could fetch parity up front, or when a data piece is slow, and use the first k pieces to arrive. It adds bytes to every read, and the first implementation fetches parity only when a data piece fails.
+
+### Other codes
+
+The [survey](./2026-12-erasure-coding/research/erasure-coding-survey.md) behind this RFC compared Reed-Solomon with locally repairable codes, regenerating codes, fountain codes and Walrus's Red Stuff. Each buys cheaper repair with something else: locally repairable codes give up surviving any m losses and have no maintained Go library, regenerating codes split each piece into hundreds or thousands of sub-chunks, fountain codes suit transmission, and Red Stuff costs 4.5 times the data because it assumes a third of nodes are dishonest. An error-correcting Reed-Solomon decoder, as Storj uses, spends two spare pieces on each wrong piece, where a digest per piece makes a wrong piece a missing one. Once stripes span data centers, a locally repairable code is worth evaluating, as a new arm of the stripe record.
+
+## Future work
+
+- **Repair**, in its own RFC: how a lost or wrong piece is found, who rebuilds it, proactive checks of pieces, degraded reads reported as hints, balancing, and how Ingot learns that a piece has moved.
+- **Very small objects stored in the catalog**, in an inline extent holding the encrypted envelope.
+- **BLAKE3 piece digests** with a Bao outboard, so a range read can check what it fetched.
+- **Steering retries** away from a node one client cannot reach, and replacing one slot's allocation within an add.
+- **Re-encoding**, when a bucket moves to a tier that survives a site. It writes a new stripe, updates the catalog and removes the old stripe.
+- **Several stripes in one `/stripe/add`**, if one call per stripe chunk proves costly.
+
+## Measurements
+
+- Read latency of the interleaved layout with 1 MiB cells against 4 MiB cells, compared with today's blob reads.
+- Degraded read latency.
+- Throughput on many small objects, which decides whether inline objects are worth building.
+- The cost of compacting aggregates as pieces are removed.
+
+[trailer hash RFC]: ./2026-09-trailer-hash.md
+[routing policy]: ./2026-08-routing-policies.md
+[routing protocol]: https://github.com/fil-forge/ucan-protocol-specs/blob/main/routing.md
+[multi-blob add]: https://github.com/fil-one/RFC/pull/29
+[`klauspost/reedsolomon`]: https://github.com/klauspost/reedsolomon
+[`did:key`]: https://w3c-ccg.github.io/did-method-key/
