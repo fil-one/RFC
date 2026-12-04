@@ -45,7 +45,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - The `InvalidPath` error name for `/routing/put`.
 - A `stored` list in the `/s3/usage/report` arguments: logical bytes added and removed per space and hour, tuple encoded like the object counts, as totals that only grow.
 - The stripe record type: a keyed union with one arm per scheme, Reed-Solomon and copies (one digest and the number of copies), generated with cbor-gen, decoded through a wrapper that fails on unknown keys, and S computed as its DAG-CBOR CID.
-- The coding library, as a package such as `libforge/stripe`: streaming interleaved encode, piece lengths for the short last row, range-read planning, degraded decode, and the cell size rule.
+- The coding library, as the package `libforge/erasure`: streaming interleaved encode, piece lengths for the short last row, range-read planning, degraded decode, and the cell size rule.
 
 ## piri
 
