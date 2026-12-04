@@ -216,7 +216,7 @@ The invocation MUST contain a unique nonce. The `/http/put` key is derived from 
 The invocation MUST fail with:
 
 1. `UnsupportedScheme` if the scheme key is not one the upload service supports.
-1. `InvalidScheme` if k or m is less than 1, if k + m is greater than 256 (the limit for GF(2^8)), if `copies` is less than 1, or if the cell size is less than 1.
+1. `InvalidScheme` if k or m is less than 1, if k + m is greater than 256 (the limit for GF(2^8)), if `copies` is less than 1 or greater than 256, or if the cell size is less than 1.
 1. `InvalidSize` if `size` is 0, or if a Reed-Solomon scheme would leave any data piece empty. A zero-byte body has no stripe, and data too short to code is stored as copies.
 1. `PieceTooLarge` if the largest piece would exceed the largest blob the storage nodes accept.
 1. `UnsupportedDigestCode` if `digestCode` is not SHA2-256 (`0x12`). Implementations MUST support SHA2-256.
@@ -253,6 +253,14 @@ A copies stripe has one digest, so its slots must all be accepted with the same 
 
 The client learns the stripe is complete from the n `/blob/accept` receipts. It already holds every digest, because it hashed every piece as it sent it, so it computes S itself and needs nothing more from the upload service. The write is complete only when all n pieces are accepted. If any upload fails, the client fails the write, and the S3 client retries it. The retry is a new `/stripe/add`, and the upload service chooses its nodes afresh.
 
+### A stripe the space already holds
+
+S follows from the scheme, the size and the piece digests, so the same bytes stored twice with the same scheme give the same S. This happens with data stored without encryption. An encrypted envelope differs on every write.
+
+When a stripe completes with an S the space already holds, the upload service keeps the record and placement it has, and stores neither again. A new piece on a node that already holds the same digest for that stripe is the same claim on that node, and stays. Every other new piece is a second copy of bytes the space already stores, and the upload service releases it from its node, subject to the reference count. The space holds S once, however many times it was added, and one `/stripe/remove` removes it.
+
+The client's accept receipts for the released pieces name locations that no longer hold them. A client treats the locations it was given as hints, as Ingot does under [Writing](#writing).
+
 ### Incomplete stripes
 
 A stripe whose pieces are not all accepted never completes, and has no S. Its pending record takes as its deadline the latest expiry of its allocations, plus a short grace period for accepts in flight. At the deadline, if fewer than n pieces are accepted, the upload service releases the accepted pieces from their nodes, as `/stripe/remove` would, and deletes the pending record. Pieces never accepted expire with their allocations. There is no `/stripe/abort`.
@@ -261,7 +269,7 @@ A stripe whose pieces are not all accepted never completes, and has no S. Its pe
 
 Pieces are not the space's blobs. When a concluded `/http/put` resolves to an allocation whose `cause` is a `/stripe/add` task, the upload service records the accepted piece against that stripe and does not list it in the space. `/blob/remove` with a piece's digest does nothing to the stripe, and a client cannot remove a single piece.
 
-A storage node keeps one claim for each digest and space. Two things in one space can rely on the same claim on the same node: a plain blob with the same bytes as a piece, or two stripes that share a piece, such as the same unencrypted data written twice. The upload service counts references for each space, node and digest across the space's blobs and the pieces of its stripes, and releases a node's claim only when nothing else in the space refers to it. The storage nodes do not change.
+A storage node keeps one claim for each digest and space. Two things in one space can rely on the same claim on the same node: a plain blob with the same bytes as a piece, or two stripes that share a piece. The upload service counts references for each space, node and digest across the space's blobs and the pieces of its stripes, and releases a node's claim only when nothing else in the space refers to it. The storage nodes do not change.
 
 ## `/stripe/remove`
 
@@ -345,6 +353,8 @@ Ingot encrypts each stripe chunk before coding it, exactly as it encrypts a blob
 
 For each stripe chunk Ingot encrypts the bytes, codes the envelope with the interleaved layout, calls `/stripe/add`, streams the n pieces, and waits for the n accept receipts. With the copies scheme there is no coding, and Ingot streams the envelope to each of the c nodes. It then computes S, stores the stripe record, keys the encryption parameters by S, records the location of each piece, and commits the catalog entry.
 
+In a bucket without encryption a write can produce an S the bucket [already holds](#a-stripe-the-space-already-holds). The upload service keeps one placement and releases the pieces of the other, and Ingot cannot tell which, least of all when two identical writes are in flight together. So Ingot keeps every location it has been given for a piece and adds the new ones to them. A reader tries a piece's locations in turn, and forgets one that no longer holds the piece.
+
 ### The catalog
 
 A coded body lists its stripes in place of blobs, as a list of S and plaintext offset pairs. A long list continues in extent blocks under a new extent union key, `/stripeextent/0`, next to `/blobextent/0`. A catalog entry says which kind of body it holds, so old manifests decode unchanged and a reader never has to guess what a digest names.
@@ -363,7 +373,7 @@ A failed tag says that some fetched range was wrong, and does not say which piec
 
 ### Removing
 
-Ingot calls `/stripe/remove` wherever it releases a blob today: overwrites, version and object deletes, multipart aborts and bucket deletes. It deletes the encryption parameters for S, which makes the stripe's bytes unreadable even before the nodes delete them.
+Ingot calls `/stripe/remove` wherever it releases a blob today: overwrites, version and object deletes, multipart aborts and bucket deletes. Two bodies in a bucket can hold the same S, so Ingot counts the bodies that refer to each S, as it counts references to a blob's digest today, and calls `/stripe/remove` when the last one goes. It deletes the encryption parameters for S, which makes the stripe's bytes unreadable even before the nodes delete them.
 
 ### Catalog shipments
 

@@ -1,6 +1,6 @@
 # Erasure coding: tentative task list by repo
 
-Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026-12-erasure-coding.md), updated 3 December 2026. Items marked *later* are outside the MVP.
+Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026-12-erasure-coding.md), updated 4 December 2026. Items marked *later* are outside the MVP.
 
 ## ingot
 
@@ -13,6 +13,8 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Ship catalog CAR segments and their index blobs as copies, whatever their size.
 - A scheme setting: when set, every new write in the region is coded; when unset, writes stay plain blobs.
 - Store stripe chunks under 5 MiB with the copies scheme: send the bytes to each of the c nodes, and read from any one copy. With the scheme setting on, call `/stripe/add` for everything and never `/blob/add`.
+- Count the bodies that refer to each S, as `blob_refs` counts references to a blob's digest, and call `/stripe/remove` when the last one goes.
+- Keep every location given for a piece and add new ones to them. Try a piece's locations in turn on read, and forget one that no longer holds the piece.
 - When a node cannot be reached, fail the S3 write so the S3 client retries.
 - When `/stripe/add` fails with `NoRoutingPolicy` or `InsufficientFailureDomains`, fail the S3 write and report a configuration error: the region's scheme and the space's routing policy do not fit.
 - Count logical stored bytes added and removed per space and hour, and report them with `/s3/usage/report`, which already carries decoded egress. Logical bytes are the S3 object size of every version, plus multipart parts from upload until they are replaced, left out at Complete or aborted, as AWS bills them. Count them for every bucket, whatever the scheme, never piece bytes.
@@ -26,6 +28,8 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
   - derive one put key for the stripe from the `/stripe/add` task link, as in the trailer hash RFC
   - collect the concluded receipts
   - once all n pieces are accepted, encode the stripe record and store it
+- When a stripe completes with an S the space already holds, keep the existing record and placement, and release every new piece whose node does not already hold that digest for the stripe.
+- For the copies scheme, require every slot to be accepted with the same digest, and otherwise treat the stripe as incomplete at once.
 - Time out incomplete stripes and remove their accepted pieces.
 - `/stripe/remove`: remove the stripe record and release every piece. Idempotent and scoped to the space, with a final receipt.
 - Count references per space, node and digest across plain blobs and stripe pieces, so `/blob/remove` and `/stripe/remove` release a node's claim only when nothing else in the space refers to it.
