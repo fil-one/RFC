@@ -259,6 +259,10 @@ S follows from the scheme, the size and the piece digests, so the same bytes sto
 
 When a stripe completes with an S the space already holds, the upload service keeps the record and placement it has, and stores neither again. A new piece on a node that already holds the same digest for that stripe is the same claim on that node, and stays. Every other new piece is a second copy of bytes the space already stores, and the upload service releases it from its node, subject to the reference count. The space holds S once, however many times it was added, and one `/stripe/remove` removes it.
 
+For one S in one space, the upload service completes a stripe and removes it one at a time. A stripe that completes after a removal of S is stored afresh, and keeps all its pieces.
+
+A client that writes the same bytes while it removes them has to order the two itself. If a write of S completes just before a removal of S that was decided earlier, the upload service drops the new pieces and then removes the old ones, and the write is left with nothing. Ingot's rule is under [Removing](#removing).
+
 The client's accept receipts for the released pieces name locations that no longer hold them. A client treats the locations it was given as hints, as Ingot does under [Writing](#writing).
 
 ### Incomplete stripes
@@ -373,7 +377,9 @@ A failed tag says that some fetched range was wrong, and does not say which piec
 
 ### Removing
 
-Ingot calls `/stripe/remove` wherever it releases a blob today: overwrites, version and object deletes, multipart aborts and bucket deletes. Two bodies in a bucket can hold the same S, so Ingot counts the bodies that refer to each S, as it counts references to a blob's digest today, and calls `/stripe/remove` when the last one goes. It deletes the encryption parameters for S, which makes the stripe's bytes unreadable even before the nodes delete them.
+Ingot calls `/stripe/remove` wherever it releases a blob today: overwrites, version and object deletes, multipart aborts and bucket deletes. Two bodies in a bucket can hold the same S, so Ingot counts the bodies that refer to each S, as it counts references to a blob's digest today, and calls `/stripe/remove` when the last one goes.
+
+A write counts as a reference before its stripe exists. Ingot hashes every piece as it streams, and the stripe completes only when Ingot concludes the last `/http/put`, so Ingot knows S before the upload service does. It records a pending reference to S before it concludes the puts, and a removal of S does nothing while any reference remains, pending ones included. For one S, Ingot never concludes a write and runs a removal at the same time. It orders the add and release of a blob's digest in the same way today. It deletes the encryption parameters for S, which makes the stripe's bytes unreadable even before the nodes delete them.
 
 ### Catalog shipments
 
