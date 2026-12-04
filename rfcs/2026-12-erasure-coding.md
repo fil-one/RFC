@@ -321,6 +321,8 @@ The `path` names the node's region, site, enclosure and disk, in that order. Rec
 
 The policy's `level` names how widely its stripes are spread: index 2, the enclosure, for stage 2, and index 1, the site, once stripes span data centers.
 
+When a policy sets a `level`, every candidate needs a `path` that reaches it. A `/routing/put` MUST fail with the error name `InvalidPath` if it sets a `level` and any candidate has no `path`, or a `path` with no entry at that index. A policy without a `level` stores no stripes, and its candidates need no `path`.
+
 ### The placement rule
 
 The upload service places a stripe within the space's routing policy so that:

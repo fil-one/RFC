@@ -36,12 +36,13 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Count references per space, node and digest across plain blobs and stripe pieces, so `/blob/remove` and `/stripe/remove` release a node's claim only when nothing else in the space refers to it.
 - Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe. When a put's allocation has a `/stripe/add` cause, record the accepted piece against the pending stripe and do not list it in the space.
 - Store stripe records and placement in new tables in sprue's Postgres, for repair. Ingot keeps its own copy of each record in its catalog, so the MVP needs no command to fetch records from sprue.
-- Store a failure domain path (region, site, enclosure, disk) on each routing policy candidate, and the policy's spread level. Place a stripe's pieces across that level, at most m to a domain, evenly spread, and never two on one node. Refuse `/stripe/add` for a space with no policy, or with fewer than ⌈n ÷ m⌉ domains (c for copies).
+- Store a failure domain path (region, site, enclosure, disk) on each routing policy candidate, and the policy's spread level. Place a stripe's pieces across that level, at most m to a domain, evenly spread, and never two on one node. Refuse `/stripe/add` for a space with no policy, or with fewer than ⌈n ÷ m⌉ domains (c for copies). Refuse a `/routing/put` that sets a level some candidate's path does not reach, with `InvalidPath`.
 
 ## libforge
 
 - Capability definitions for `/stripe/add` and `/stripe/remove`, with the scheme union in the arguments and a list of accept promises in the receipt.
 - A failure domain path in the routing policy candidate, and a spread level in the `/routing/put` arguments.
+- The `InvalidPath` error name for `/routing/put`.
 - A `stored` list in the `/s3/usage/report` arguments: logical bytes added and removed per space and hour, tuple encoded like the object counts, as totals that only grow.
 - The stripe record type: a keyed union with one arm per scheme, Reed-Solomon and copies (one digest and the number of copies), generated with cbor-gen, decoded through a wrapper that fails on unknown keys, and S computed as its DAG-CBOR CID.
 - The coding library, as a package such as `libforge/stripe`: streaming interleaved encode, piece lengths for the short last row, range-read planning, degraded decode, and the cell size rule.
