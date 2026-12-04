@@ -72,7 +72,25 @@ A healthy read fetches only data pieces, and only the byte ranges it needs. A re
 
 ### The scheme
 
-The scheme for this RFC is systematic Reed-Solomon over GF(2^8) with the reducing polynomial and encoding matrix of [`klauspost/reedsolomon`] in its default configuration. A region that codes uses k = 8 and m = 4. The protocol allows other values, and the stripe record carries them.
+The scheme for this RFC is systematic Reed-Solomon over GF(2^8). A region that codes uses k = 8 and m = 4. The protocol allows other values, and the stripe record carries them.
+
+The code is defined as follows, and [`klauspost/reedsolomon`] in its default configuration implements it:
+
+- The field is GF(2^8) with the reducing polynomial x^8 + x^4 + x^3 + x^2 + 1 (`0x11D`). Addition is XOR.
+- V is the n × k Vandermonde matrix with V[r][c] = r^c, where r is the row number taken as a field element and 0^0 is 1.
+- The encoding matrix is V multiplied by the inverse of its top k rows. Its top k rows are then the identity, and its last m rows give the parity.
+- Byte j of parity piece p is the sum over the data pieces i of E[k + p][i] × (byte j of data piece i), where E is the encoding matrix.
+
+For RS 8+4 the parity rows of the encoding matrix are, in hex:
+
+```
+1a 84 ba 33 e7 10 c6 27
+84 1a 33 ba 10 e7 27 c6
+ba 33 1a 84 c6 27 e7 10
+33 ba 84 1a 27 c6 10 e7
+```
+
+As a test vector, eight data pieces of four bytes each, holding the bytes `01` to `20` in order (`01020304`, `05060708` and so on to `1d1e1f20`), give the parity pieces `21222399`, `2526272a`, `292a2bd7` and `2d2e2f8e`. An implementation of `/stripe/rs/0` MUST reproduce them.
 
 Systematic means the k data pieces hold the stripe chunk's bytes unchanged, so a healthy read does no decoding. Reed-Solomon stores the least for a given loss tolerance, and survives the loss of any m pieces. Its cost is repair, which reads k pieces to rebuild one, and that cost matters least inside one site. See [Alternatives considered](#other-codes) for the other codes surveyed.
 
@@ -102,7 +120,7 @@ A read of a byte range maps to at most one contiguous range in each data piece.
 
 The cell size c is the stripe chunk's length divided by k, rounded up, when that is less than the cap, and the cap otherwise. The cap is 1 MiB.
 
-A stripe chunk smaller than k times the cap is coded in a single row, so the stored size stays at n ÷ k of the stripe chunk, however small it is.
+A stripe chunk smaller than k times the cap is coded in a single row. Each parity piece is then one cell long, so the stored size stays within m bytes of n ÷ k of the stripe chunk, however small it is.
 
 A stripe chunk can be coded only when every data piece gets at least one byte, which is when (k − 1) × c is less than its length. A shorter one would leave data pieces empty, and an empty piece cannot be allocated, so `/stripe/add` refuses it. This affects only stripe chunks of (k − 1)² bytes or fewer, 49 bytes for k = 8. Ingot stores stripe chunks that small as [copies](#small-data).
 
@@ -231,6 +249,8 @@ The client streams each piece to its slot's address, hashing it as it sends, and
 
 When the last of the n pieces is accepted, the upload service encodes the stripe record from the accepted digests in slot order, computes S, and stores the record. Every digest in it is one a storage node computed and verified, so nothing in the record rests on the client's word.
 
+A copies stripe has one digest, so its slots must all be accepted with the same digest. If they differ, the client sent different bytes to different nodes, and no record can describe the result. The upload service then treats the stripe as [incomplete](#incomplete-stripes) without waiting for the deadline: it releases the accepted pieces and deletes the pending record. The client compares the digests in the accept receipts with its own, as it does for every piece, and fails the write.
+
 The client learns the stripe is complete from the n `/blob/accept` receipts. It already holds every digest, because it hashed every piece as it sent it, so it computes S itself and needs nothing more from the upload service. The write is complete only when all n pieces are accepted. If any upload fails, the client fails the write, and the S3 client retries it. The retry is a new `/stripe/add`, and the upload service chooses its nodes afresh.
 
 ### Incomplete stripes
@@ -337,7 +357,9 @@ When a data piece fails (an error, a timeout or a failed check), the reader fetc
 
 A stripe stored as copies is read from any one copy, as a blob is today. When that copy fails, the reader tries another.
 
-A piece digest covers the whole piece, so a range read cannot check what it fetched against the digest unless it fetches the whole piece. Range reads of plain blobs have the same limit today. Ingot's envelope carries a GCM tag for each encryption chunk, so altered bytes fail to decrypt.
+A piece digest covers the whole piece, so a range read cannot check what it fetched against the digest unless it fetches the whole piece. Range reads of plain blobs have the same limit today. Ingot's envelope carries a GCM tag for each encryption chunk, so altered bytes fail to decrypt. A bucket without encryption has no such check on a range, as today.
+
+A failed tag says that some fetched range was wrong, and does not say which piece it came from. When a range fails to decrypt, the reader falls back to whole pieces for that stripe. It fetches a whole piece, checks it against its digest in the stripe record, and treats a piece that fails as missing. Once it holds k pieces that passed, it decodes the rows it needs and decrypts again. The fallback reads up to n whole pieces, and happens only when a node returns wrong bytes.
 
 ### Removing
 
