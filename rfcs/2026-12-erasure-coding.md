@@ -10,7 +10,7 @@ Status: Experimental
 
 The [staged plan for erasure coding](https://github.com/fil-one/RFC/pull/39) sets out how Forge moves from data protected by ZFS inside one disk enclosure to data that survives losing an enclosure, then a data center, then a region. Stage 2 is the first stage that codes data: a stripe of pieces spread across the enclosures of one site, so that losing a whole enclosure loses nothing.
 
-This RFC specifies the protocol and the first implementation for that stage. It adds two commands to the upload service, `/stripe/add` and `/stripe/remove`, and leaves the blob protocol on the storage nodes as it is. Each piece of a stripe is an ordinary blob, uploaded without a known digest as the [trailer hash RFC] allows, and accepted by its storage node as any blob is. The upload service records which pieces form a stripe, places them across failure domains, and identifies the stripe by the digest of a small record listing its pieces.
+This RFC specifies the protocol and the first implementation for that stage. It adds three commands to the upload service, `/stripe/add`, `/stripe/accept` and `/stripe/remove`, and changes one thing on the storage nodes: what they take as the reason to release a piece. Each piece of a stripe is an ordinary blob, uploaded without a known digest as the [trailer hash RFC] allows, and accepted by its storage node as any blob is. The upload service records which pieces form a stripe, places them across failure domains, and identifies the stripe by the digest of a small record listing its pieces.
 
 Erasure coding is switched on for a whole region at a time. Where it is on, Ingot stores everything as stripes. Data of 5 MiB and above is coded, using systematic Reed-Solomon with 8 data pieces and 4 parity pieces. This stores 1.5 times the data and survives the loss of any 4 pieces, so three pieces in each of four enclosures survive losing an enclosure and one more piece. Smaller data is stored as 3 full copies in 3 enclosures.
 
@@ -64,7 +64,7 @@ flowchart TB
   class p9,p10,p11,p12 parity
 ```
 
-A write cuts the body into stripe chunks, encrypts each one, and codes the encrypted bytes into n pieces. The client calls `/stripe/add`, streams the n pieces to the n nodes the upload service allocated, and concludes the n `/http/put` receipts. Once the n `/blob/accept` receipts come back, the stripe is stored. The client computes S from the piece digests it hashed while streaming, and writes S into its catalog.
+A write cuts the body into stripe chunks, encrypts each one, and codes the encrypted bytes into n pieces. The client calls `/stripe/add`, streams the n pieces to the n nodes the upload service allocated, and concludes the n `/http/put` receipts. The upload service then has every node accept its piece, stores the stripe record, and issues a `/stripe/accept` receipt that tells the client the stripe is stored. The client computes S from the piece digests it hashed while streaming, and writes S into its catalog.
 
 A healthy read fetches only data pieces, and only the byte ranges it needs. A read that finds a data piece missing or wrong fetches parity for the rows that piece covers, and decodes.
 
@@ -178,11 +178,11 @@ A version of an arm pins everything needed to reproduce every piece byte for byt
 
 ### Where the record is kept
 
-The upload service stores each stripe record when the last piece is accepted, as the system of record for repair. Ingot also stores each record in its catalog block store, as a block the catalog entry links to by S. Ingot has the record in hand when it writes, so the read path never fetches a record from the upload service, and the record ships with Ingot's catalog segments. DAG-CBOR gives every record one encoding, and the record is content addressed by it, so the two copies cannot disagree.
+The upload service stores each stripe record when every piece is accepted, as the system of record for repair. Ingot also stores each record in its catalog block store, as a block the catalog entry links to by S. Ingot has the record in hand when it writes, so the read path never fetches a record from the upload service, and the record ships with Ingot's catalog segments. DAG-CBOR gives every record one encoding, and the record is content addressed by it, so the two copies cannot disagree.
 
 ## `/stripe/add`
 
-An authorized agent MAY invoke `/stripe/add` on a space to store a chunk of data as a stripe. The receipt and its container carry the n allocations, `/http/put` tasks and `/blob/accept` tasks, one for each slot, as `/blob/add` carries one of each.
+An authorized agent MAY invoke `/stripe/add` on a space to store a chunk of data as a stripe. The response carries an allocation and an `/http/put` task for each slot, and one `/stripe/accept` task for the stripe, where `/blob/add` carries one allocation, one put and one `/blob/accept`.
 
 ### Arguments
 
@@ -226,55 +226,97 @@ The invocation MUST fail with:
 
 The upload service does not check the cell size rule. It checks only that the pieces fit.
 
-### Allocations, puts and accepts
+### Allocations and puts
 
 The upload service chooses n storage nodes by the [placement rule](#placement) and invokes `/blob/allocate` on each, without a digest, with `blob.digestCode` and the slot's piece length as `blob.size`, as the trailer hash RFC specifies. The `cause` of every allocation is the `/stripe/add` task link.
 
-All n `/http/put` tasks share one subject: the [`did:key`] of the Ed25519 key whose seed is the last 32 bytes of the multihash of the `/stripe/add` task link. The tasks differ by the allocation each names in `destination`. No two slots of a stripe are allocated on the same node.
+A node may refuse its allocation, or fail to answer in time. The upload service then keeps the allocations that succeeded, leaves that node out, and chooses a node for each failed slot by the placement rule, counting the nodes that hold slots. It repeats this until every slot is allocated. When no node is left that the rule allows, the invocation fails with `CandidateUnavailable`, and the upload service invokes `/blob/reject` for each allocation it made, so the nodes do not hold room for a stripe that will not come.
 
-Each `/blob/accept` task is built as the trailer hash RFC specifies for a digest-less blob, and takes its digest from the `/http/put` receipt of its slot.
+All n `/http/put` tasks share one subject: the [`did:key`] of the Ed25519 key whose seed is the last 32 bytes of the multihash of the `/stripe/add` task link. The tasks differ by the allocation each names in `destination`. No two slots of a stripe are allocated on the same node.
 
 ### Receipt
 
 ```ipldsch
 type AddOK struct {
-  site [Promise]  # one await/ok promise on each /blob/accept task, in slot order
+  site Promise  # await/ok on the /stripe/accept task
 }
 ```
 
-The container carries the n `/blob/allocate` invocations and receipts and the n `/http/put` and `/blob/accept` invocations.
+The container carries the n `/blob/allocate` invocations and receipts, the n `/http/put` invocations, and the [`/stripe/accept`](#stripeaccept) invocation.
 
-### Completing the stripe
+### Keeping pieces apart from blobs
 
-The client streams each piece to its slot's address, hashing it as it sends, and concludes each `/http/put` receipt with `/ucan/conclude`, as for a digest-less blob. The `/blob/accept` receipts come back in the `/ucan/conclude` responses.
+Pieces are not the space's blobs. When a concluded `/http/put` resolves to an allocation the upload service made for a `/stripe/add`, it records the put against that stripe. It does not accept the piece as a blob and does not list it in the space. `/blob/remove` with a piece's digest does nothing to the stripe, and a client cannot remove a single piece.
 
-When the last of the n pieces is accepted, the upload service encodes the stripe record from the accepted digests in slot order, computes S, and stores the record. Every digest in it is one a storage node computed and verified, so nothing in the record rests on the client's word.
+A storage node keeps one claim for each digest and space. Two things in one space can rely on the same claim on the same node: a plain blob with the same bytes as a piece, or two stripes that share a piece. The upload service counts references for each space, node and digest across the space's blobs and the pieces of its stripes, and releases a node's claim only when nothing else in the space refers to it.
 
-A copies stripe has one digest, so its slots must all be accepted with the same digest. If they differ, the client sent different bytes to different nodes, and no record can describe the result. The upload service then treats the stripe as [incomplete](#incomplete-stripes) without waiting for the deadline: it releases the accepted pieces and deletes the pending record. The client compares the digests in the accept receipts with its own, as it does for every piece, and fails the write.
+## `/stripe/accept`
 
-The client learns the stripe is complete from the n `/blob/accept` receipts. It already holds every digest, because it hashed every piece as it sent it, so it computes S itself and needs nothing more from the upload service. The write is complete only when all n pieces are accepted. If any upload fails, the client fails the write, and the S3 client retries it. The retry is a new `/stripe/add`, and the upload service chooses its nodes afresh.
+`/stripe/accept` is the task that completes a stripe. The upload service issues the invocation when it answers `/stripe/add`, and runs it itself once the client has concluded every `/http/put`. Its receipt tells the client what became of the stripe, whatever the outcome.
+
+Accepting a stripe as a whole, and no piece before the last put is concluded, means a stripe that cannot complete has nothing accepted on any node. Its allocations are dropped with `/blob/reject`, which needs no word from the space.
+
+```ipldsch
+type AcceptArguments struct {
+  space DID
+  _put  [Promise]  # await/ok on each slot's /http/put task, in slot order
+}
+
+type AcceptOK struct {
+  stripe Link    # S
+  site   [Link]  # the location commitment for each slot's piece, in slot order
+}
+```
+
+The upload service is the issuer, audience and subject of the invocation. The put promises make the task unique to its `/stripe/add`.
+
+### Running the task
+
+The client streams each piece to its slot's address, hashing it as it sends, and concludes each `/http/put` receipt with `/ucan/conclude`, as for a digest-less blob. The upload service records each concluded put and the digest its receipt reports, and accepts nothing yet.
+
+When the last of the n puts is concluded, the upload service has a digest for every slot, and runs the task:
+
+1. If the scheme is copies and the reported digests differ, the client sent different bytes to different nodes, and no record can describe the result. The task fails with `DigestMismatch`.
+1. It encodes the stripe record from the reported digests and computes S. If the space [already holds S](#a-stripe-the-space-already-holds), the task succeeds with the stripe the space holds.
+1. Otherwise it invokes `/blob/accept` on each node, built as the trailer hash RFC specifies for a digest-less blob, with the slot's put receipt as evidence. Each node checks the digest it computed against the receipt, as it does for any digest-less blob.
+1. When all n pieces are accepted, it stores the record and the node of each slot, and the task succeeds with S and the n location commitments.
+
+Every digest in a stored record is one a storage node computed and verified, so nothing in the record rests on the client's word.
+
+The task MUST fail with:
+
+1. `PutFailed` if the client concludes any `/http/put` with a failure.
+1. `DigestMismatch` if the copies of a copies stripe were put with different digests.
+1. `PieceNotAccepted` if a storage node refuses to accept a piece, as it does when the bytes it received do not match the digest in the put receipt.
+1. `StripeExpired` if the [deadline](#incomplete-stripes) passes before the stripe completes.
+
+When a node cannot be reached, the upload service tries its `/blob/accept` again until the deadline. The accept is idempotent.
+
+When the task fails, the upload service invokes `/blob/reject` for every allocation that was not accepted and deletes its record of the pending stripe. The stripe has no S, and the client fails the write. The S3 client retries it, and the retry is a new `/stripe/add` with nodes chosen afresh.
+
+A task that fails with `PieceNotAccepted` or `StripeExpired` after some nodes accepted their pieces leaves those pieces on their nodes. A node releases an accepted piece only for a [reason it can check](#releasing-a-piece), and a stripe with no S gives it none. This can happen only when a node fails or misbehaves between the last put and its accept. Releasing such pieces is future work.
+
+### The receipt
+
+The upload service issues the receipt. When the `/ucan/conclude` that delivers the last put completes the stripe, its response carries the receipt, the n `/blob/accept` receipts and the location commitments they name. Otherwise the client fetches the receipt by the task link, as it fetches any receipt.
+
+The client already holds every digest, because it hashed every piece as it sent it, so it computes S itself and checks it against the receipt. The write is complete only when the receipt is a success.
 
 ### A stripe the space already holds
 
 S follows from the scheme, the size and the piece digests, so the same bytes stored twice with the same scheme give the same S. This happens with data stored without encryption. An encrypted envelope differs on every write.
 
-When a stripe completes with an S the space already holds, the upload service keeps the record and placement it has, and stores neither again. A new piece on a node that already holds the same digest for that stripe is the same claim on that node, and stays. Every other new piece is a second copy of bytes the space already stores, and the upload service releases it from its node, subject to the reference count. The space holds S once, however many times it was added, and one `/stripe/remove` removes it.
+When the reported digests give an S the space already holds, the upload service accepts none of the new pieces. It invokes `/blob/reject` for each new allocation, keeps the record and placement it has, and the task succeeds with S and the location commitments of the pieces the space holds. The space holds S once, however many times it was added, and one `/stripe/remove` removes it.
 
-For one S in one space, the upload service completes a stripe and removes it one at a time. A stripe that completes after a removal of S is stored afresh, and keeps all its pieces.
+The check uses digests the client reported, and that is safe. A client that reports the digests of a stripe its space holds, having sent other bytes, gets back the stripe the space holds and has its new bytes dropped.
 
-A client that writes the same bytes while it removes them has to order the two itself. If a write of S completes just before a removal of S that was decided earlier, the upload service drops the new pieces and then removes the old ones, and the write is left with nothing. Ingot's rule is under [Removing](#removing).
+For one S in one space, the upload service accepts a stripe and removes it one at a time. A stripe accepted after a removal of S is stored afresh.
 
-The client's accept receipts for the released pieces name locations that no longer hold them. A client treats the locations it was given as hints, as Ingot does under [Writing](#writing).
+A client that writes the same bytes while it removes them has to order the two itself. If a write of S is accepted just before a removal of S that was decided earlier, the upload service drops the new pieces and then removes the old ones, and the write is left with nothing. Ingot's rule is under [Removing](#removing).
 
 ### Incomplete stripes
 
-A stripe whose pieces are not all accepted never completes, and has no S. Its pending record takes as its deadline the latest expiry of its allocations, plus a short grace period for accepts in flight. At the deadline, if fewer than n pieces are accepted, the upload service releases the accepted pieces from their nodes, as `/stripe/remove` would, and deletes the pending record. Pieces never accepted expire with their allocations. There is no `/stripe/abort`.
-
-### Keeping pieces apart from blobs
-
-Pieces are not the space's blobs. When a concluded `/http/put` resolves to an allocation whose `cause` is a `/stripe/add` task, the upload service records the accepted piece against that stripe and does not list it in the space. `/blob/remove` with a piece's digest does nothing to the stripe, and a client cannot remove a single piece.
-
-A storage node keeps one claim for each digest and space. Two things in one space can rely on the same claim on the same node: a plain blob with the same bytes as a piece, or two stripes that share a piece. The upload service counts references for each space, node and digest across the space's blobs and the pieces of its stripes, and releases a node's claim only when nothing else in the space refers to it. The storage nodes do not change.
+A stripe whose puts are not all concluded never completes, and has no S. Its pending record takes as its deadline the latest expiry of its allocations, plus a short grace period. At the deadline the task fails with `StripeExpired`, as above, so a client that asks later learns what happened. There is no `/stripe/abort`.
 
 ## `/stripe/remove`
 
@@ -292,7 +334,19 @@ The upload service deletes the stripe record from the space and releases each pi
 
 The command is idempotent. Removing a stripe the space does not hold, or has already removed, succeeds. A successful receipt is final, as a `/blob/remove` receipt is: afterwards the space holds no stripe S.
 
-An incomplete stripe cannot be removed with this command, because it has no S. The deadline above removes it.
+An incomplete stripe cannot be removed with this command, because it has no S. Its `/stripe/accept` task ends it.
+
+### Releasing a piece
+
+A storage node releases a space's claim on a blob when the upload service invokes `/blob/release`. The node does not take the upload service's word that the space asked for the removal. Today the release names a `/blob/remove` invocation as its cause, and the node checks that the invocation is rooted at the space and names the digest.
+
+A stripe is removed by S, and S names no digest. So this RFC adds a second cause a node accepts: a `/stripe/remove` invocation, sent with the stripe record. The node MUST check that:
+
+- the invocation is a valid `/stripe/remove` whose subject is the release's space, with a proof chain rooted at the space
+- the link of the record is the `stripe` the invocation names
+- the record lists the release's digest as one of its pieces
+
+A release that fails any check fails as a release with a bad `/blob/remove` cause does today. The record is small, and travels in the request beside the invocation and its proofs.
 
 ## Placement
 
@@ -340,7 +394,7 @@ The upload service makes this check against every candidate of the policy, wheth
 
 Among the placements the rule allows, the upload service chooses nodes by their weights, as it does for a blob.
 
-Placement is recorded. The upload service records the node of each slot when it allocates, and only the upload service changes placement, through repair or balancing. Ingot keeps the location of each piece it writes, from the accept receipts, as a cache.
+Placement is recorded. The upload service records the node of each slot when it allocates, and only the upload service changes placement, through repair or balancing. Ingot keeps the location of each piece it writes, from the `/stripe/accept` receipt, as a cache.
 
 ## Ingot
 
@@ -362,9 +416,9 @@ A stripe chunk under 5 MiB is stored with the copies scheme, as [Small data](#sm
 
 Ingot encrypts each stripe chunk before coding it, exactly as it encrypts a blob today, and codes the whole envelope. Coding the ciphertext means storage nodes only ever hold encrypted bytes, and **repair can rebuild a piece from k others without the content key**.
 
-For each stripe chunk Ingot encrypts the bytes, codes the envelope with the interleaved layout, calls `/stripe/add`, streams the n pieces, and waits for the n accept receipts. With the copies scheme there is no coding, and Ingot streams the envelope to each of the c nodes. It then computes S, stores the stripe record, keys the encryption parameters by S, records the location of each piece, and commits the catalog entry.
+For each stripe chunk Ingot encrypts the bytes, codes the envelope with the interleaved layout, calls `/stripe/add`, streams the n pieces, concludes the n puts, and waits for the `/stripe/accept` receipt. With the copies scheme there is no coding, and Ingot streams the envelope to each of the c nodes. When the receipt is a success, Ingot checks its S against the one it computed, stores the stripe record, keys the encryption parameters by S, records the location of each piece from the receipt, and commits the catalog entry. When the receipt is a failure, Ingot fails the write.
 
-In a bucket without encryption a write can produce an S the bucket [already holds](#a-stripe-the-space-already-holds). The upload service keeps one placement and releases the pieces of the other, and Ingot cannot tell which, least of all when two identical writes are in flight together. So Ingot keeps every location it has been given for a piece and adds the new ones to them. A reader tries a piece's locations in turn, and forgets one that no longer holds the piece.
+In a bucket without encryption a write can produce an S the bucket [already holds](#a-stripe-the-space-already-holds). The receipt then names the locations of the pieces the space holds, which may be on other nodes than the ones this write sent to, and Ingot records the locations the receipt gives.
 
 ### The catalog
 
@@ -390,7 +444,7 @@ When no choice decrypts, more than one piece is wrong, and the reader falls back
 
 Ingot calls `/stripe/remove` wherever it releases a blob today: overwrites, version and object deletes, multipart aborts and bucket deletes. Two bodies in a bucket can hold the same S, so Ingot counts the bodies that refer to each S, as it counts references to a blob's digest today, and calls `/stripe/remove` when the last one goes.
 
-A write counts as a reference before its stripe exists. Ingot hashes every piece as it streams, and the stripe completes only when Ingot concludes the last `/http/put`, so Ingot knows S before the upload service does. It records a pending reference to S before it concludes the puts, and a removal of S does nothing while any reference remains, pending ones included. For one S, Ingot never concludes a write and runs a removal at the same time. It orders the add and release of a blob's digest in the same way today. It deletes the encryption parameters for S, which makes the stripe's bytes unreadable even before the nodes delete them.
+A write counts as a reference before its stripe exists. Ingot hashes every piece as it streams, and the upload service accepts the stripe only when Ingot concludes the last `/http/put`, so Ingot knows S before the upload service does. It records a pending reference to S before it concludes the puts, and a removal of S does nothing while any reference remains, pending ones included. For one S, Ingot never concludes a write and runs a removal at the same time. It orders the add and release of a blob's digest in the same way today. It deletes the encryption parameters for S, which makes the stripe's bytes unreadable even before the nodes delete them.
 
 ### Catalog shipments
 
@@ -485,7 +539,7 @@ The upload service resolves the space's routing policy, places one piece in each
 
 Slot 2 goes to `did:key:zNodeB` with a size of 1,048,576, and slot 3, the parity piece, to `did:key:zNodeC` with a size of 1,951,424. Each node returns an upload address, as in the trailer hash RFC.
 
-### 3. Upload service builds the put and accept tasks
+### 3. Upload service builds the put tasks and the accept task
 
 All three `/http/put` tasks share one subject, the key derived from the `/stripe/add` task link. They differ by the allocation each names. The put for slot 1:
 
@@ -514,20 +568,23 @@ All three `/http/put` tasks share one subject, the key derived from the `/stripe
 }
 ```
 
-The accept for slot 1 takes its digest from the put's receipt:
+The upload service issues one `/stripe/accept` task for the stripe, to itself. It names the three puts in slot order:
 
 ```jsonc
-{ // "/": "bafy..accept1"
+{ // "/": "bafy..stripeAccept"
   "iss": "did:web:upload.example.com",
-  "aud": "did:key:zNodeA",
-  "sub": "did:key:zNodeA",
-  "cmd": "/blob/accept",
+  "aud": "did:web:upload.example.com",
+  "sub": "did:web:upload.example.com",
+  "cmd": "/stripe/accept",
   "args": {
     "space": "did:key:zAliceSpace",
-    "blob": { "digestCode": 18, "size": 1951424 },
-    "_put": { "await/ok": { "/": "bafy..put1" } }
+    "_put": [
+      { "await/ok": { "/": "bafy..put1" } },
+      { "await/ok": { "/": "bafy..put2" } },
+      { "await/ok": { "/": "bafy..put3" } }
+    ]
   },
-  "prf": [{ "/": "bafy..dlgNodeA" }],
+  "prf": [],
   "nonce": { "/": { "bytes": "" } },
   "exp": 1735689600
 }
@@ -535,7 +592,7 @@ The accept for slot 1 takes its digest from the put's receipt:
 
 ### 4. Upload service responds to `/stripe/add`
 
-The receipt lists one promise for each slot's accept, in slot order. The container carries the three allocate invocations and receipts, and the three put and accept invocations.
+The receipt holds one promise, on the `/stripe/accept` task. The container carries the three allocate invocations and receipts, the three put invocations, and the `/stripe/accept` invocation.
 
 ```jsonc
 {
@@ -547,11 +604,7 @@ The receipt lists one promise for each slot's accept, in slot order. The contain
     "ran": { "/": "bafy..stripeAdd" },
     "out": {
       "ok": {
-        "site": [
-          { "await/ok": { "/": "bafy..accept1" } },
-          { "await/ok": { "/": "bafy..accept2" } },
-          { "await/ok": { "/": "bafy..accept3" } }
-        ]
+        "site": { "await/ok": { "/": "bafy..stripeAccept" } }
       }
     }
   },
@@ -561,7 +614,7 @@ The receipt lists one promise for each slot's accept, in slot order. The contain
 
 ### 5. Client streams the pieces and concludes the puts
 
-The client encodes the stripe chunk one row at a time and streams the three pieces to their addresses at once, hashing each as it sends. It issues a receipt for each put with the digest it computed, and concludes each with `/ucan/conclude`. The put receipt for slot 1:
+The client encodes the stripe chunk one row at a time and streams the three pieces to their addresses at once, hashing each as it sends. It issues a receipt for each put with the digest it computed, and concludes them with `/ucan/conclude`. The put receipt for slot 1:
 
 ```jsonc
 {
@@ -581,11 +634,11 @@ The client encodes the stripe chunk one row at a time and streams the three piec
 }
 ```
 
-Each node checks the digest it computed against the receipt, accepts the piece, and the `/blob/accept` receipt comes back in the `/ucan/conclude` response.
+The upload service records each concluded put, and accepts nothing until it has all three.
 
-### 6. The stripe is complete
+### 6. The upload service accepts the stripe
 
-When the third piece is accepted, the upload service encodes the stripe record from the three accepted digests in slot order and stores it:
+With the third put concluded, the upload service encodes the stripe record from the three reported digests in slot order and computes S:
 
 ```jsonc
 { // "/": "bafy..S"
@@ -602,7 +655,32 @@ When the third piece is accepted, the upload service encodes the stripe record f
 }
 ```
 
-The client holds the same three digests, so it encodes the same record, computes the same S, and writes S into its catalog.
+The space does not hold S, so the upload service invokes `/blob/accept` on each of the three nodes with its slot's put receipt. Each node checks the digest it computed against the receipt, accepts the piece and returns a location commitment. The upload service stores the record and the node of each slot, and issues the receipt for the `/stripe/accept` task:
+
+```jsonc
+{
+  "iss": "did:web:upload.example.com",
+  "aud": "did:web:upload.example.com",
+  "sub": "did:web:upload.example.com",
+  "cmd": "/ucan/assert/receipt",
+  "args": {
+    "ran": { "/": "bafy..stripeAccept" },
+    "out": {
+      "ok": {
+        "stripe": { "/": "bafy..S" },
+        "site": [
+          { "/": "bafy..location1" },
+          { "/": "bafy..location2" },
+          { "/": "bafy..location3" }
+        ]
+      }
+    }
+  },
+  "iat": 1735689530
+}
+```
+
+The receipt comes back in the response to the `/ucan/conclude` that delivered the third put. The client holds the same three digests, so it encodes the same record, checks that its S is the receipt's, and writes S into its catalog.
 
 ### 7. Reading a range
 
@@ -627,26 +705,29 @@ If that fetch fails, the reader needs k = 2 values for each byte position of the
 }
 ```
 
-The upload service deletes the record and releases the three pieces from their nodes, and the receipt's result is an empty map.
+The upload service deletes the record and invokes `/blob/release` on each of the three nodes, with this invocation as the cause and the stripe record beside it. The receipt's result is an empty map.
 
 ## Rollout
 
-1. libforge: the stripe record and command types, the coding package, stored bytes in `/s3/usage/report`, and the candidate path in routing policies.
-1. The upload service: `/stripe/add`, `/stripe/remove`, stripe records and placement, the reference count, the incomplete stripe deadline, and failure domains in routing policies.
+1. libforge: the stripe record and command types, the `/stripe/remove` cause in `/blob/release`, the coding package, stored bytes in `/s3/usage/report`, and the candidate path in routing policies.
+1. The storage nodes: `/blob/release` with a `/stripe/remove` cause.
+1. The upload service: `/stripe/add`, `/stripe/accept`, `/stripe/remove`, stripe records and placement, the reference count, the incomplete stripe deadline, and failure domains in routing policies.
 1. Hilt: `/stripe/add` beside `/blob/add` in the catalog write grants, `/stripe/remove` beside `/blob/remove` wherever it is granted, cleanup delegations included, failure domain paths in the admin API that sets a provider's policy, and stored bytes beside object counts.
 1. Ingot: writing, reading and removing stripes, and stored bytes, behind the scheme setting, which is off by default.
 1. Local and development stacks: enough storage nodes for a smaller scheme, such as RS 4+2, each given its own enclosure in the policy.
 1. A region that codes: failure domain paths in its provider's policy, then the scheme setting in Ingot.
 
-The storage nodes need no protocol change. They must accept digest-less allocations at every piece size, down to a single byte, and removals of pieces folded into aggregates must succeed on chain.
+The storage nodes change in that one place. They must also accept digest-less allocations at every piece size, down to a single byte, and removals of pieces folded into aggregates must succeed on chain.
 
 ## Security considerations
 
-The `/http/put` key of a stripe is derived from the `/stripe/add` task link, so anyone who holds the task link can issue a `/http/put` receipt with a different digest. As in the trailer hash RFC, such a receipt can only make that piece's `/blob/accept` fail with `BlobDigestMismatch`, which fails the write. It cannot make a node commit to data it does not hold.
+The `/http/put` key of a stripe is derived from the `/stripe/add` task link, so anyone who holds the task link can issue a `/http/put` receipt with a different digest. As in the trailer hash RFC, such a receipt can only make that piece's `/blob/accept` fail with `BlobDigestMismatch`, which fails the `/stripe/accept` task and the write. It cannot make a node commit to data it does not hold.
 
-The upload service computes S only from digests the storage nodes verified. A client that writes a different S into its own catalog can only harm its own reads.
+The upload service stores a record only when the storage nodes have verified every digest in it. A client that writes a different S into its own catalog can only harm its own reads.
 
 A reader checks the stripe record against S, and each fetched piece against its digest when it fetches the whole piece, or through the GCM tags of Ingot's encryption envelope when it fetches a range.
+
+A storage node releases a piece of a stripe only when it has checked a `/stripe/remove` from the space and a record that ties the piece to the stripe removed. The upload service cannot release a piece on its own word, as it cannot release a blob.
 
 One `/stripe/add` makes up to 256 allocations. The upload service sets no limit on a space's allocations, for blobs or for stripes. As with `/blob/add`, the invocation must be authorized and the space provisioned.
 
@@ -666,6 +747,10 @@ This RFC departs from the staged plan in four places.
 The plan's other decisions are taken as it states them, or left to later stages: failure domains as an ordered path, systematic Reed-Solomon pinned per scheme, re-encoding when a bucket moves to a wider tier, and the durability target for each tier, which product sets before the tier is sold.
 
 ## Alternatives considered
+
+### Accepting each piece as its put is concluded
+
+Each piece could be accepted when its own put is concluded, as a blob is, with the stripe complete when the last accept succeeds. Pieces would then be accepted for stripes that never complete: copies put with different digests, a second write of a stripe the space holds, and stripes that reach their deadline. A node releases an accepted piece only when the space asks for a removal, and none of these has one. Accepting the stripe as a whole leaves nothing accepted in those cases, and gives the client one receipt for every outcome.
 
 ### Coding on `/blob/add`
 
@@ -704,7 +789,8 @@ The [survey](./2026-12-erasure-coding/research/erasure-coding-survey.md) behind 
 - **Repair**, in its own RFC: how a lost or wrong piece is found, who rebuilds it, proactive checks of pieces, degraded reads reported as hints, balancing, and how Ingot learns that a piece has moved.
 - **Very small objects stored in the catalog**, in an inline extent holding the encrypted envelope.
 - **BLAKE3 piece digests** with a Bao outboard, so a range read can check what it fetched.
-- **Steering retries** away from a node one client cannot reach, and replacing one slot's allocation within an add.
+- **Steering retries** away from a node one client cannot reach.
+- **Releasing accepted pieces of a stripe that failed partway**, when a node fails between the last put and its accept.
 - **Re-encoding**, when a bucket moves to a tier that survives a site. It writes a new stripe, updates the catalog and removes the old stripe.
 - **Several stripes in one `/stripe/add`**, if one call per stripe chunk proves costly.
 

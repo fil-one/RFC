@@ -4,7 +4,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 
 ## ingot
 
-- Write path: cut each part or PutObject body into stripe chunks of k × `max_blob_size` and encode them with the shared coding library. Call `/stripe/add`, stream the n pieces, conclude the n `/http/put` receipts, wait for the n `/blob/accept` receipts, compute S from the piece digests, and record S in the manifest.
+- Write path: cut each part or PutObject body into stripe chunks of k × `max_blob_size` and encode them with the shared coding library. Call `/stripe/add`, stream the n pieces, conclude the n `/http/put` receipts, wait for the `/stripe/accept` receipt, check its S against the one computed from the piece digests, and record S in the manifest. Fail the write when the receipt is a failure.
 - Catalog: a coded body lists its stripes, as S and plaintext offset pairs, in place of blobs, and a long list continues in extent blocks under a new extent union key, `/stripeextent/0`, next to `/blobextent/0`. The entry says which kind of body it holds.
 - Encrypt each stripe chunk as a blob is encrypted today and code the whole envelope. Key the encryption parameters row by S and the location rows by piece digest, and delete the row for S when the stripe is removed.
 - Store each stripe record as a block in the catalog blockstore, linked from the stripe extent by S, so it ships with the catalog segments.
@@ -17,7 +17,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Store stripe chunks under 5 MiB with the copies scheme: send the bytes to each of the c nodes, and read from any one copy. With the scheme setting on, call `/stripe/add` for everything and never `/blob/add`.
 - Count the bodies that refer to each S, as `blob_refs` counts references to a blob's digest, and call `/stripe/remove` when the last one goes.
 - Compute S once the pieces are uploaded and record a pending reference to it before concluding the puts. For one S, never conclude a write and run a removal at the same time, and have a removal do nothing while any reference remains.
-- Keep every location given for a piece and add new ones to them. Try a piece's locations in turn on read, and forget one that no longer holds the piece.
+- Record the location of each piece from the `/stripe/accept` receipt. For a stripe the space already holds, these are the locations of the pieces it holds, which may be on other nodes than the write sent to.
 - When a node cannot be reached, fail the S3 write so the S3 client retries.
 - When `/stripe/add` fails with `NoRoutingPolicy` or `InsufficientFailureDomains`, fail the S3 write and report a configuration error: the region's scheme and the space's routing policy do not fit. When it fails with `CandidateUnavailable`, fail the write as for the same error from `/blob/add`: the policy fits and too few of its nodes are taking data.
 - Count logical stored bytes added and removed per space and hour, and report them with `/s3/usage/report`, which already carries decoded egress. Logical bytes are the S3 object size of every version, plus multipart parts from upload until they are replaced, left out at Complete or aborted, as AWS bills them. Count them for every bucket, whatever the scheme, never piece bytes.
@@ -29,20 +29,30 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
   - validate the scheme and its parameters, the stripe chunk size, the digest code, the nonce and the space's policy, with the error names in the RFC
   - place n digest-less allocations by the placement rule (c copies in c separate domains for the copies scheme), with each allocation's cause the `/stripe/add` task link
   - derive one put key for the stripe from the `/stripe/add` task link, as in the trailer hash RFC
-  - collect the concluded receipts
-  - once all n pieces are accepted, encode the stripe record and store it
-- When a stripe completes with an S the space already holds, keep the existing record and placement, and release every new piece whose node does not already hold that digest for the stripe. For one S in one space, complete and remove one at a time.
-- For the copies scheme, require every slot to be accepted with the same digest, and otherwise treat the stripe as incomplete at once.
-- Time out incomplete stripes and remove their accepted pieces.
-- `/stripe/remove`: remove the stripe record and release every piece. Idempotent and scoped to the space, with a final receipt.
+  - when a node refuses or does not answer, keep the allocations that worked and place only the failed slots, until every slot is allocated or the nodes run out
+  - reject the allocations made when the add fails
+  - issue the `/stripe/accept` invocation and promise it in the receipt
+- `/stripe/accept`, run by sprue once every put of a stripe is concluded:
+  - record each concluded put and its reported digest, and accept nothing until all n are in
+  - fail with `PutFailed` when a put is concluded with a failure, and with `DigestMismatch` when copies were put with different digests
+  - when the reported digests give an S the space already holds, accept nothing, reject the new allocations, and succeed with S and the locations of the pieces the space holds
+  - otherwise accept every piece on its node, store the record and placement, and succeed with S and the location commitments
+  - retry an accept on a node that cannot be reached until the deadline, and fail with `PieceNotAccepted` when a node refuses a piece
+  - on any failure, reject the allocations that were not accepted
+  - return the receipt in the `/ucan/conclude` response that completes the stripe, and serve it by task link
+- For one S in one space, accept and remove one at a time.
+- At a pending stripe's deadline, fail its `/stripe/accept` with `StripeExpired` and reject its allocations.
+- `/stripe/remove`: remove the stripe record and release every piece, with the `/stripe/remove` invocation as the cause of each `/blob/release` and the stripe record beside it. Idempotent and scoped to the space, with a final receipt.
 - Count references per space, node and digest across plain blobs and stripe pieces, so `/blob/remove` and `/stripe/remove` release a node's claim only when nothing else in the space refers to it.
-- Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe. When a put's allocation has a `/stripe/add` cause, record the accepted piece against the pending stripe and do not list it in the space.
+- Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe. When a put's allocation was made for a `/stripe/add`, record the put against the pending stripe, and neither accept it as a blob nor list it in the space.
 - Store stripe records and placement in new tables in sprue's Postgres, for repair. Ingot keeps its own copy of each record in its catalog, so the MVP needs no command to fetch records from sprue.
 - Store a failure domain path (region, site, enclosure, disk) on each routing policy candidate, and the policy's spread level. Place a stripe's pieces across that level, at most m to a domain, evenly spread, and never two on one node. Refuse `/stripe/add` with `NoRoutingPolicy` for a space with no policy, with `InsufficientFailureDomains` when the policy has no level or its candidates cannot hold the stripe by the rule, and with `CandidateUnavailable` when they could but too few are taking data. Refuse a `/routing/put` that sets a level some candidate's path does not reach, with `InvalidPath`.
 
 ## libforge
 
-- Capability definitions for `/stripe/add` and `/stripe/remove`, with the scheme union in the arguments and a list of accept promises in the receipt.
+- Capability definitions for `/stripe/add`, `/stripe/accept` and `/stripe/remove`: the scheme union in the add arguments, one promise on the `/stripe/accept` task in the add receipt, and S with the location commitments in the accept receipt.
+- The error names of `/stripe/accept`: `PutFailed`, `DigestMismatch`, `PieceNotAccepted` and `StripeExpired`.
+- `/blob/release` documented with its second cause, a `/stripe/remove` invocation sent with the stripe record.
 - A failure domain path in the routing policy candidate, and a spread level in the `/routing/put` arguments.
 - The `InvalidPath` error name for `/routing/put`.
 - A `stored` list in the `/s3/usage/report` arguments: logical bytes added and removed per space and hour, tuple encoded like the object counts, as totals that only grow.
@@ -53,7 +63,8 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 
 ## piri
 
-- No protocol changes for the MVP.
+- `/blob/release` accepts a `/stripe/remove` invocation as its cause, sent with the stripe record. The node checks that the invocation is valid and rooted at the release's space, that the record's link is the stripe it names, and that the record lists the release's digest.
+- *Later:* a way to release accepted pieces of a stripe that failed partway through its accepts.
 - Test digest-less allocate, PUT, accept and aggregation end to end for blobs of 1 byte and of a few hundred bytes, the sizes of the smallest copies. The code has no minimum size, and nothing tests it.
 - Regions that code need a piri that includes #259, which lets the piece commitment cover blobs under 65 bytes.
 - Fix piece removals that revert on chain ([FIL-1657](https://linear.app/filecoin-foundation/issue/FIL-1657)).
