@@ -19,7 +19,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Compute S once the pieces are uploaded and record a pending reference to it before concluding the puts. For one S, never conclude a write and run a removal at the same time, and have a removal do nothing while any reference remains.
 - Keep every location given for a piece and add new ones to them. Try a piece's locations in turn on read, and forget one that no longer holds the piece.
 - When a node cannot be reached, fail the S3 write so the S3 client retries.
-- When `/stripe/add` fails with `NoRoutingPolicy` or `InsufficientFailureDomains`, fail the S3 write and report a configuration error: the region's scheme and the space's routing policy do not fit.
+- When `/stripe/add` fails with `NoRoutingPolicy` or `InsufficientFailureDomains`, fail the S3 write and report a configuration error: the region's scheme and the space's routing policy do not fit. When it fails with `CandidateUnavailable`, fail the write as for the same error from `/blob/add`: the policy fits and too few of its nodes are taking data.
 - Count logical stored bytes added and removed per space and hour, and report them with `/s3/usage/report`, which already carries decoded egress. Logical bytes are the S3 object size of every version, plus multipart parts from upload until they are replaced, left out at Complete or aborted, as AWS bills them. Count them for every bucket, whatever the scheme, never piece bytes.
 - *Later:* very small objects stored in the catalog, in an inline extent arm.
 
@@ -38,7 +38,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Count references per space, node and digest across plain blobs and stripe pieces, so `/blob/remove` and `/stripe/remove` release a node's claim only when nothing else in the space refers to it.
 - Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe. When a put's allocation has a `/stripe/add` cause, record the accepted piece against the pending stripe and do not list it in the space.
 - Store stripe records and placement in new tables in sprue's Postgres, for repair. Ingot keeps its own copy of each record in its catalog, so the MVP needs no command to fetch records from sprue.
-- Store a failure domain path (region, site, enclosure, disk) on each routing policy candidate, and the policy's spread level. Place a stripe's pieces across that level, at most m to a domain, evenly spread, and never two on one node. Refuse `/stripe/add` for a space with no policy, or with fewer than ⌈n ÷ m⌉ domains (c for copies). Refuse a `/routing/put` that sets a level some candidate's path does not reach, with `InvalidPath`.
+- Store a failure domain path (region, site, enclosure, disk) on each routing policy candidate, and the policy's spread level. Place a stripe's pieces across that level, at most m to a domain, evenly spread, and never two on one node. Refuse `/stripe/add` with `NoRoutingPolicy` for a space with no policy, with `InsufficientFailureDomains` when the policy has no level or its candidates cannot hold the stripe by the rule, and with `CandidateUnavailable` when they could but too few are taking data. Refuse a `/routing/put` that sets a level some candidate's path does not reach, with `InvalidPath`.
 
 ## libforge
 

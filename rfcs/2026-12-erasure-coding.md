@@ -220,8 +220,9 @@ The invocation MUST fail with:
 1. `InvalidSize` if `size` is 0, or if a Reed-Solomon scheme would leave any data piece empty. A zero-byte body has no stripe, and data too short to code is stored as copies.
 1. `PieceTooLarge` if the largest piece would exceed the largest blob the storage nodes accept.
 1. `UnsupportedDigestCode` if `digestCode` is not SHA2-256 (`0x12`). Implementations MUST support SHA2-256.
-1. `NoRoutingPolicy` if the space has no routing policy.
-1. `InsufficientFailureDomains` if the space's routing policy cannot satisfy the [placement rule](#placement).
+1. `NoRoutingPolicy` if the space has no routing policy, or refers to one that no longer exists.
+1. `InsufficientFailureDomains` if the space's routing policy sets no `level`, or its candidates cannot satisfy the [placement rule](#placement).
+1. `CandidateUnavailable`, the error name `/blob/add` uses, if the policy's candidates can satisfy the placement rule but too few of them are taking data.
 
 The upload service does not check the cell size rule. It checks only that the pieces fit.
 
@@ -333,7 +334,11 @@ The upload service places a stripe within the space's routing policy so that:
 
 For RS 8+4 across enclosures this means at most 4 pieces to an enclosure, and 3 to each of four enclosures when four are available. Losing any one enclosure then leaves at least 8 pieces. Copies go to c different domains.
 
-If the policy has fewer than ⌈n ÷ m⌉ domains at its level, or fewer than c for copies, `/stripe/add` fails with `InsufficientFailureDomains`. A stripe placed with less spread could not survive the loss its region is meant to survive, and nothing would show it. Failing shows the setup error on the first write.
+If the policy's candidates cannot hold the stripe by this rule, `/stripe/add` fails with `InsufficientFailureDomains`. That is the case when the policy has fewer than ⌈n ÷ m⌉ domains at its level, or fewer than c for copies, and also when it has enough domains but too few nodes in them: three enclosures of two nodes each cannot hold the 12 pieces of RS 8+4. A policy without a `level` fails the same way. A stripe placed with less spread could not survive the loss its region is meant to survive, and nothing would show it. Failing shows the setup error on the first write.
+
+The upload service makes this check against every candidate of the policy, whether or not the node is taking data, so `InsufficientFailureDomains` always means the policy needs changing. When the policy could hold the stripe but too few of its nodes are taking data at the time of the write, `/stripe/add` fails with `CandidateUnavailable`, as `/blob/add` does when no candidate can serve it. The upload service never places a stripe with less spread to work around a node that is out of service.
+
+Among the placements the rule allows, the upload service chooses nodes by their weights, as it does for a blob.
 
 Placement is recorded. The upload service records the node of each slot when it allocates, and only the upload service changes placement, through repair or balancing. Ingot keeps the location of each piece it writes, from the accept receipts, as a cache.
 
@@ -343,7 +348,7 @@ Placement is recorded. The upload service records the node of each slot when it 
 
 Ingot codes when its scheme setting is set, which makes every new write in its region a stripe. Without the setting, writes stay plain blobs, as today. There is no per-bucket choice: each region stores data one way, as the staged plan has it, and an S3 request has nowhere to carry one.
 
-Ingot's scheme and the space's routing policy are set separately, and nothing checks that they fit until a write. Sprue refuses `/stripe/add` with `NoRoutingPolicy` or `InsufficientFailureDomains` before it allocates anything, so a mismatch fails the S3 write with no bytes uploaded, and Ingot reports it as a configuration error.
+Ingot's scheme and the space's routing policy are set separately, and nothing checks that they fit until a write. Sprue refuses `/stripe/add` with `NoRoutingPolicy` or `InsufficientFailureDomains` before it allocates anything, so a mismatch fails the S3 write with no bytes uploaded, and Ingot reports it as a configuration error. `CandidateUnavailable` is a different case: the policy fits and some of its nodes are out of service, so Ingot fails the write as it does when `/blob/add` returns that error, and the S3 client retries.
 
 ### Writing
 
