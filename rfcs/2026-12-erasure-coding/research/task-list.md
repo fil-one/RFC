@@ -1,6 +1,6 @@
 # Erasure coding: tentative task list by repo
 
-Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026-12-erasure-coding.md), updated 4 December 2026. Items marked *later* are outside the MVP.
+Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026-12-erasure-coding.md), updated 7 December 2026. Items marked *later* are outside the MVP.
 
 ## ingot
 
@@ -9,6 +9,8 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Encrypt each stripe chunk as a blob is encrypted today and code the whole envelope. Key the encryption parameters row by S and the location rows by piece digest, and delete the row for S when the stripe is removed.
 - Store each stripe record as a block in the catalog blockstore, linked from the stripe extent by S, so it ships with the catalog segments.
 - Read path: load the stripe record from the catalog blockstore, map the plaintext range onto the envelope and then onto at most one range in each data piece, and fetch them in parallel. When a data piece fails, fetch parity for only the rows it covers and decode. Check whole pieces against their digests, and rely on the envelope's GCM tags for ranges.
+- Recover a read after part of the response is sent. Keep the offset of the last byte checked and sent. When a piece fails, ask for it again from the same location, then from another, then read the rest of the range from k other pieces with the library's degraded reader, and close the connection only when fewer than k pieces can be read.
+- When an encryption chunk fails to decrypt, fetch one parity piece's cells for its rows and decode with each data piece left out in turn until it decrypts. Treat the piece left out as missing and forget its location. Fall back to whole pieces, checked against their digests, when no choice decrypts.
 - Delete path: call `/stripe/remove` wherever a body is retired today (version delete, overwrite, abort, bucket delete).
 - Ship catalog CAR segments and their index blobs as copies, whatever their size.
 - A scheme setting: when set, every new write in the region is coded; when unset, writes stay plain blobs.
@@ -46,6 +48,8 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - A `stored` list in the `/s3/usage/report` arguments: logical bytes added and removed per space and hour, tuple encoded like the object counts, as totals that only grow.
 - The stripe record type: a keyed union with one arm per scheme, Reed-Solomon and copies (one digest and the number of copies), generated with cbor-gen, decoded through a wrapper that fails on unknown keys, and S computed as its DAG-CBOR CID.
 - The coding library, as the package `libforge/erasure`: streaming interleaved encode, piece lengths for the short last row, range-read planning, degraded decode, and the cell size rule.
+- A degraded range reader in the coding library: a range read from the rows of any k pieces, with the cells of missing data pieces rebuilt a row at a time.
+- An error from the coding library that names the slot of the piece that failed to read or write, so a reader can drop that piece and carry on.
 
 ## piri
 
@@ -69,6 +73,8 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 
 - Run enough storage nodes in each development stack to hold a stripe of a smaller scheme, such as RS 4+2, each with its own enclosure in its failure domain path.
 - Configure the failure domain path of each deployed node, and the spread level, in its provider's routing policy.
+  - infra-nodes: declare each node's path where the node is configured, and send it with the node's onboarding request.
+  - infra-central: onboarding takes the path of the node being onboarded and the region's spread level, keeps the recorded path of every node already in the region, and passes them all to hilt, since setting a provider's nodes replaces the whole policy. Until then it passes none, which suits regions that store plain blobs.
 - Configure the scheme in Ingot for regions that code: RS 8+4 with a 1 MiB cell cap. Regions without it stay on plain blobs.
 - Give sprue's Postgres the same replication and backups as the other infra-central databases, since it now holds stripe records.
 - Set the aggregation threshold once FIL-1656 is settled.

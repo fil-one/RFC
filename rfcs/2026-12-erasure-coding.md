@@ -371,11 +371,15 @@ A ranged read finds the stripes that cover the range from their offsets and load
 
 When a data piece fails (an error, a timeout or a failed check), the reader fetches parity only for the rows the failed piece covers, decodes those rows, and trims the result. A healthy read fetches no parity.
 
+A piece can also fail after part of the response has been sent. Every byte already sent has passed its check, so the reader carries on from the first encryption chunk it has not sent: it asks for the piece again, from the same node or another that holds it, and otherwise reads the rest of the range without that piece. When fewer than k pieces can be read it closes the connection, as a failed blob read does today, and the S3 client retries.
+
 A stripe stored as copies is read from any one copy, as a blob is today. When that copy fails, the reader tries another.
 
 A piece digest covers the whole piece, so a range read cannot check what it fetched against the digest unless it fetches the whole piece. Range reads of plain blobs have the same limit today. Ingot's envelope carries a GCM tag for each encryption chunk, so altered bytes fail to decrypt. A bucket without encryption has no such check on a range, as today.
 
-A failed tag says that some fetched range was wrong, and does not say which piece it came from. When a range fails to decrypt, the reader falls back to whole pieces for that stripe. It fetches a whole piece, checks it against its digest in the stripe record, and treats a piece that fails as missing. Once it holds k pieces that passed, it decodes the rows it needs and decrypts again. The fallback reads up to n whole pieces, and happens only when a node returns wrong bytes.
+A failed tag says that some fetched range was wrong, and does not say which piece it came from. When an encryption chunk fails to decrypt, the reader first looks for one wrong piece. It fetches one parity piece's cells for the rows that hold the chunk, and decodes those rows with each data piece left out in turn until the chunk decrypts. That is at most k decodes of a few rows, quick enough to finish inside the response. The piece left out when the chunk decrypts is the wrong one, and the reader treats it as missing for the rest of the read.
+
+When no choice decrypts, more than one piece is wrong, and the reader falls back to whole pieces for that stripe. It fetches a whole piece, checks it against its digest in the stripe record, and treats a piece that fails as missing. Once it holds k pieces that passed, it decodes the rows it needs and decrypts again. The fallback reads up to n whole pieces, and happens only when more than one node returns wrong bytes.
 
 ### Removing
 
