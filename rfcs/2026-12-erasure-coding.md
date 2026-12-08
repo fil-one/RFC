@@ -146,7 +146,7 @@ Libraries that need equal-length inputs get the short cells zero-padded in memor
 
 ### Encoding
 
-The stripe record is a keyed union: a single-entry CBOR map whose key names the scheme and its version, following the pattern Ingot uses for its catalog blocks. Each scheme is one arm. A reader MUST decode through a wrapper that fails when no known key is present, so a record in a format the reader does not know fails to decode instead of decoding as empty.
+The stripe record is a keyed union: a single-entry CBOR map whose key names the scheme and its version, following the pattern Ingot uses for its catalog blocks. A reader MUST decode through a wrapper that fails when no known key is present, so a record in a format the reader does not know fails to decode instead of decoding as empty.
 
 ```ipldsch
 type StripeRecord union {
