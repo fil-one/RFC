@@ -42,7 +42,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
   - return the receipt in the `/ucan/conclude` response that completes the stripe, and serve it by task link
 - For one S in one space, accept and remove one at a time.
 - At a pending stripe's deadline, fail its `/stripe/accept` with `StripeExpired` and reject its allocations.
-- `/stripe/remove`: remove the stripe record and release every piece, with the `/stripe/remove` invocation as the cause of each `/blob/release` and the stripe record beside it. Idempotent and scoped to the space, with a final receipt.
+- `/stripe/remove`: remove the stripe record and release every piece, with the `/stripe/remove` invocation as the cause of each `/blob/release` and the stripe record in the release's metadata. Idempotent and scoped to the space, with a final receipt.
 - Count references per space, node and digest across plain blobs and stripe pieces, so `/blob/remove` and `/stripe/remove` release a node's claim only when nothing else in the space refers to it.
 - Keep pieces apart from the space's blobs, so `/blob/remove` with a piece digest does nothing to a stripe. When a put's allocation was made for a `/stripe/add`, record the put against the pending stripe, and neither accept it as a blob nor list it in the space.
 - Store stripe records and placement in new tables in sprue's Postgres, for repair. Ingot keeps its own copy of each record in its catalog, so the MVP needs no command to fetch records from sprue.
@@ -52,7 +52,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 
 - Capability definitions for `/stripe/add`, `/stripe/accept` and `/stripe/remove`: the scheme union in the add arguments, one promise on the `/stripe/accept` task in the add receipt, and S with the location commitments in the accept receipt.
 - The error names of `/stripe/accept`: `PutFailed`, `DigestMismatch`, `PieceNotAccepted` and `StripeExpired`.
-- `/blob/release` documented with its second cause, a `/stripe/remove` invocation sent with the stripe record.
+- `/blob/release` documented with its second cause, a `/stripe/remove` invocation, with the stripe record in the release's metadata under the key `record`.
 - A failure domain path in the routing policy candidate, and a spread level in the `/routing/put` arguments.
 - The `InvalidPath` error name for `/routing/put`.
 - A `stored` list in the `/s3/usage/report` arguments: logical bytes added and removed per space and hour, tuple encoded like the object counts, as totals that only grow.
@@ -63,7 +63,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 
 ## piri
 
-- `/blob/release` accepts a `/stripe/remove` invocation as its cause, sent with the stripe record. The node checks that the invocation is valid and rooted at the release's space, that the record's link is the stripe it names, and that the record lists the release's digest.
+- `/blob/release` accepts a `/stripe/remove` invocation as its cause, with the stripe record in the metadata of the release. The node checks that the invocation is valid and rooted at the release's space, that the link of the record in the metadata is the stripe it names, and that the record lists the release's digest.
 - *Later:* a way to release accepted pieces of a stripe that failed partway through its accepts.
 - Test digest-less allocate, PUT, accept and aggregation end to end for blobs of 1 byte and of a few hundred bytes, the sizes of the smallest copies. The code has no minimum size, and nothing tests it.
 - Regions that code need a piri that includes #259, which lets the piece commitment cover blobs under 65 bytes.

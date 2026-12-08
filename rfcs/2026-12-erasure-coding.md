@@ -340,13 +340,15 @@ An incomplete stripe cannot be removed with this command, because it has no S. I
 
 A storage node releases a space's claim on a blob when the upload service invokes `/blob/release`. The node does not take the upload service's word that the space asked for the removal. Today the release names a `/blob/remove` invocation as its cause, and the node checks that the invocation is rooted at the space and names the digest.
 
-A stripe is removed by S, and S names no digest. So this RFC adds a second cause a node accepts: a `/stripe/remove` invocation, sent with the stripe record. The node MUST check that:
+A stripe is removed by S, and S names no digest. So this RFC adds a second cause a node accepts: a `/stripe/remove` invocation. The upload service puts the stripe record in the metadata of the `/blob/release` invocation, under the key `record`, as the record's DAG-CBOR bytes. The node MUST check that:
 
 - the invocation is a valid `/stripe/remove` whose subject is the release's space, with a proof chain rooted at the space
-- the link of the record is the `stripe` the invocation names
+- the release's metadata holds a record whose link is the `stripe` the `/stripe/remove` names
 - the record lists the release's digest as one of its pieces
 
-A release that fails any check fails as a release with a bad `/blob/remove` cause does today. The record is small, and travels in the request beside the invocation and its proofs.
+A release that fails any check fails as a release with a bad `/blob/remove` cause does today.
+
+The record comes from the upload service, which the node does not trust to speak for the space. The node needs no such trust: the space signed S, and only the stripe's own record hashes to S. The arguments of `/blob/release` do not change, and a client removing a stripe sends nothing but S.
 
 ## Placement
 
@@ -705,7 +707,7 @@ If that fetch fails, the reader needs k = 2 values for each byte position of the
 }
 ```
 
-The upload service deletes the record and invokes `/blob/release` on each of the three nodes, with this invocation as the cause and the stripe record beside it. The receipt's result is an empty map.
+The upload service deletes the record and invokes `/blob/release` on each of the three nodes, with this invocation as the cause and the stripe record in the metadata of each release. The receipt's result is an empty map.
 
 ## Rollout
 
