@@ -457,6 +457,8 @@ A write counts as a reference before its stripe exists. Ingot hashes every piece
 
 Ingot's catalog segments and their index blobs are stored as copies, whatever their size. Each copy holds the whole segment under its own digest, so the existing lookup from a catalog block to a byte range inside a segment works unchanged, and reading a segment needs no stripe record. A full 64 MiB segment is then stored three times.
 
+`/index/add` requires the index to be stored in the space. The upload service accepts an index that is a blob listed in the space, as today, or a piece of a stripe the space holds.
+
 ## Accounting
 
 Stored bytes are counted _without_ parity, extra copies or encryption overhead. Egress is the decoded, decrypted bytes served to the S3 client, as `/s3/usage/report` already carries.
@@ -718,7 +720,7 @@ The upload service deletes the record and invokes `/blob/release` on each of the
 
 1. libforge: the stripe record and command types, the `/stripe/remove` cause in `/blob/release`, the coding package, stored bytes in `/s3/usage/report`, and the candidate path in routing policies.
 1. The storage nodes: `/blob/release` with a `/stripe/remove` cause.
-1. The upload service: `/stripe/add`, `/stripe/accept`, `/stripe/remove`, stripe records and placement, the reference count, the incomplete stripe deadline, and failure domains in routing policies.
+1. The upload service: `/stripe/add`, `/stripe/accept`, `/stripe/remove`, stripe records and placement, the reference count, the incomplete stripe deadline, `/index/add` for an index stored as a piece, and failure domains in routing policies.
 1. Hilt: `/stripe/add` beside `/blob/add` in the catalog write grants, `/stripe/remove` beside `/blob/remove` wherever it is granted, cleanup delegations included, failure domain paths in the admin API that sets a provider's policy, and stored bytes beside object counts.
 1. Ingot: writing, reading and removing stripes, and stored bytes, behind the scheme setting, which is off by default.
 1. Local and development stacks: enough storage nodes for a smaller scheme, such as RS 4+2, each given its own enclosure in the policy.
