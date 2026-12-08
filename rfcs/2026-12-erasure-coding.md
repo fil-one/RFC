@@ -177,7 +177,7 @@ The record holds nothing that can change after it is written. It does not contai
 
 ### What a version pins
 
-A version of an arm pins everything needed to reproduce every piece byte for byte, so that repair can rebuild a piece identical to the one lost. For `/stripe/rs/0` that is the field and its polynomial, the encoding matrix, the interleaved layout, the cell order within a row and the short last row. Changing any of them is a new version, and readers support each version they may find.
+A version of a scheme pins everything needed to reproduce every piece byte for byte, so that repair can rebuild a piece identical to the one lost. For `/stripe/rs/0` that is the field and its polynomial, the encoding matrix, the interleaved layout, the cell order within a row and the short last row. Changing any of them is a new version, and readers support each version they may find.
 
 ### Where the record is kept
 
@@ -212,7 +212,7 @@ type CopiesScheme struct {
 }
 ```
 
-The scheme arm carries every field of the matching stripe record arm except the piece digests. The upload service computes each piece's length from `size` and the scheme, so it can make digest-less allocations before any byte is sent.
+The `scheme` argument uses the same keys as the stripe record and carries the scheme's parameters. The upload service computes each piece's length from `size` and the scheme, so it can make digest-less allocations before any byte is sent.
 
 The invocation MUST contain a unique nonce. The `/http/put` key is derived from the task link, as in the trailer hash RFC, and two stripe chunks of the same size and scheme would otherwise share it. An invocation without a nonce MUST fail with the error name `MissingNonce`.
 
@@ -787,7 +787,7 @@ A reader could fetch parity up front, or when a data piece is slow, and use the 
 
 ### Other codes
 
-The [survey](./2026-12-erasure-coding/research/erasure-coding-survey.md) behind this RFC compared Reed-Solomon with locally repairable codes, regenerating codes, fountain codes and Walrus's Red Stuff. Each buys cheaper repair with something else: locally repairable codes give up surviving any m losses and have no maintained Go library, regenerating codes split each piece into hundreds or thousands of sub-chunks, fountain codes suit transmission, and Red Stuff costs 4.5 times the data because it assumes a third of nodes are dishonest. An error-correcting Reed-Solomon decoder, as Storj uses, spends two spare pieces on each wrong piece, where a digest per piece makes a wrong piece a missing one. Once stripes span data centers, a locally repairable code is worth evaluating, as a new arm of the stripe record.
+The [survey](./2026-12-erasure-coding/research/erasure-coding-survey.md) behind this RFC compared Reed-Solomon with locally repairable codes, regenerating codes, fountain codes and Walrus's Red Stuff. Each buys cheaper repair with something else: locally repairable codes give up surviving any m losses and have no maintained Go library, regenerating codes split each piece into hundreds or thousands of sub-chunks, fountain codes suit transmission, and Red Stuff costs 4.5 times the data because it assumes a third of nodes are dishonest. An error-correcting Reed-Solomon decoder, as Storj uses, spends two spare pieces on each wrong piece, where a digest per piece makes a wrong piece a missing one. Once stripes span data centers, a locally repairable code is worth evaluating, as a new scheme in the stripe record.
 
 ## Future work
 
