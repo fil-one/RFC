@@ -185,7 +185,7 @@ The upload service stores each stripe record when every piece is accepted, as th
 
 ## `/stripe/add`
 
-An authorized agent MAY invoke `/stripe/add` on a space to store a chunk of data as a stripe. The response carries an allocation and an `/http/put` task for each slot, and one `/stripe/accept` task for the stripe, where `/blob/add` carries one allocation, one put and one `/blob/accept`.
+An authorized agent MAY invoke `/stripe/add` on a space to store a chunk of data as a stripe. The response carries an allocation, an `/http/put` task and a `/blob/accept` task for each slot, and one `/stripe/accept` task for the stripe, where `/blob/add` carries one allocation, one put and one `/blob/accept`.
 
 ### Arguments
 
@@ -245,7 +245,7 @@ type AddOK struct {
 }
 ```
 
-The container carries the n `/blob/allocate` invocations and receipts, the n `/http/put` invocations, and the [`/stripe/accept`](#stripeaccept) invocation.
+The container carries the n `/blob/allocate` invocations and receipts, the n `/http/put` invocations, the n `/blob/accept` invocations, and the [`/stripe/accept`](#stripeaccept) invocation.
 
 ### Keeping pieces apart from blobs
 
@@ -261,8 +261,8 @@ Accepting a stripe as a whole, and no piece before the last put is concluded, me
 
 ```ipldsch
 type AcceptArguments struct {
-  space DID
-  _put  [Promise]  # await/ok on each slot's /http/put task, in slot order
+  space   DID
+  _accept [Promise]  # await/ok on each slot's /blob/accept task, in slot order
 }
 
 type AcceptOK struct {
@@ -271,7 +271,7 @@ type AcceptOK struct {
 }
 ```
 
-The upload service is the issuer, audience and subject of the invocation. The put promises make the task unique to its `/stripe/add`.
+The upload service is the issuer, audience and subject of the invocation. Each slot's `/blob/accept` task awaits the slot's `/http/put`, and the upload service fixes both when it answers `/stripe/add`. It sends the `/blob/accept` to the slot's node later, when it runs this task. The accept promises make the task unique to its `/stripe/add`, and let a node tell which stripe a piece was accepted for: a node records the `/blob/accept` task that made each of its claims.
 
 ### Running the task
 
@@ -281,7 +281,7 @@ When the last of the n puts is concluded, the upload service has a digest for ev
 
 1. If the scheme is copies and the reported digests differ, the client sent different bytes to different nodes, and no record can describe the result. The task fails with `DigestMismatch`.
 1. It encodes the stripe record from the reported digests and computes S. If the space [already holds S](#a-stripe-the-space-already-holds), the task succeeds with the stripe the space holds.
-1. Otherwise it invokes `/blob/accept` on each node, built as the trailer hash RFC specifies for a digest-less blob, with the slot's put receipt as evidence. Each node checks the digest it computed against the receipt, as it does for any digest-less blob.
+1. Otherwise it invokes each slot's `/blob/accept` on its node, built as the trailer hash RFC specifies for a digest-less blob, with the slot's put receipt as evidence. Each node checks the digest it computed against the receipt, as it does for any digest-less blob.
 1. When all n pieces are accepted, it stores the record and the node of each slot, and the task succeeds with S and the n location commitments.
 
 Every digest in a stored record is one a storage node computed and verified, so nothing in the record rests on the client's word.
@@ -297,7 +297,7 @@ When a node cannot be reached, the upload service tries its `/blob/accept` again
 
 When the task fails, the upload service invokes `/blob/reject` for every allocation that was not accepted and deletes its record of the pending stripe. The stripe has no S, and the client fails the write. The S3 client retries it, and the retry is a new `/stripe/add` with nodes chosen afresh.
 
-A task that fails with `PieceNotAccepted` or `StripeExpired` after some nodes accepted their pieces leaves those pieces on their nodes. A node releases an accepted piece only for a [reason it can check](#releasing-a-piece), and a stripe with no S gives it none. This can happen only when a node fails or misbehaves between the last put and its accept. Releasing such pieces is future work.
+A task can fail with `PieceNotAccepted` or `StripeExpired` after some nodes accepted their pieces, when a node fails or misbehaves between the last put and its accept. The upload service then invokes `/blob/release` on each node of the stripe, subject to the reference count, with this task as the [cause](#releasing-a-piece). The stripe has no S for the space to remove, so the failed task is the reason the node is given.
 
 ### The receipt
 
@@ -349,9 +349,19 @@ A stripe is removed by S, and S names no digest. So this RFC adds a second cause
 - the release's metadata holds a record whose link is the `stripe` the `/stripe/remove` names
 - the record lists the release's digest as one of its pieces
 
-A release that fails any check fails as a release with a bad `/blob/remove` cause does today.
-
 The record comes from the upload service, which the node does not trust to speak for the space. The node needs no such trust: the space signed S, and only the stripe's own record hashes to S. The arguments of `/blob/release` do not change, and a client removing a stripe sends nothing but S.
+
+A stripe that failed after some of its pieces were accepted was never stored, and the space has no S to remove. So a node accepts a third cause: the [`/stripe/accept`](#stripeaccept) task that failed. The upload service sends that invocation and its receipt with the `/blob/release`. The node MUST check that:
+
+- the invocation and its receipt are signed by the upload service that issued the release, and the receipt is a failure
+- the `space` in the task's arguments is the release's space
+- the `/blob/accept` task that made the node's claim on the release's digest for the space is one of those the task names
+
+The node does not check the expiry of the `/stripe/accept` invocation, which is issued when the stripe is added. Its receipt shows that it ran. A node that holds no accepted claim for the space and digest succeeds and drops nothing.
+
+That the stripe failed is the upload service's to say, and the node takes its receipt for it. The claim leads back to the space: the node made it for a put into an allocation whose cause is the space's `/stripe/add`.
+
+A release that fails any check fails as a release with a bad `/blob/remove` cause does today.
 
 ## Placement
 
@@ -577,7 +587,7 @@ All three `/http/put` tasks share one subject, the key derived from the `/stripe
 }
 ```
 
-The upload service issues one `/stripe/accept` task for the stripe, to itself. It names the three puts in slot order:
+The upload service fixes the `/blob/accept` task of each slot, which awaits the slot's put, and issues one `/stripe/accept` task for the stripe, to itself. It names the three accepts in slot order:
 
 ```jsonc
 { // "/": "bafy..stripeAccept"
@@ -587,10 +597,10 @@ The upload service issues one `/stripe/accept` task for the stripe, to itself. I
   "cmd": "/stripe/accept",
   "args": {
     "space": "did:key:zAliceSpace",
-    "_put": [
-      { "await/ok": { "/": "bafy..put1" } },
-      { "await/ok": { "/": "bafy..put2" } },
-      { "await/ok": { "/": "bafy..put3" } }
+    "_accept": [
+      { "await/ok": { "/": "bafy..accept1" } },
+      { "await/ok": { "/": "bafy..accept2" } },
+      { "await/ok": { "/": "bafy..accept3" } }
     ]
   },
   "prf": [],
@@ -601,7 +611,7 @@ The upload service issues one `/stripe/accept` task for the stripe, to itself. I
 
 ### 4. Upload service responds to `/stripe/add`
 
-The receipt holds one promise, on the `/stripe/accept` task. The container carries the three allocate invocations and receipts, the three put invocations, and the `/stripe/accept` invocation.
+The receipt holds one promise, on the `/stripe/accept` task. The container carries the three allocate invocations and receipts, the three put invocations, the three `/blob/accept` invocations, and the `/stripe/accept` invocation.
 
 ```jsonc
 {
@@ -718,8 +728,8 @@ The upload service deletes the record and invokes `/blob/release` on each of the
 
 ## Rollout
 
-1. libforge: the stripe record and command types, the `/stripe/remove` cause in `/blob/release`, the coding package, stored bytes in `/s3/usage/report`, and the candidate path in routing policies.
-1. The storage nodes: `/blob/release` with a `/stripe/remove` cause.
+1. libforge: the stripe record and command types, the `/stripe/remove` and `/stripe/accept` causes in `/blob/release`, the coding package, stored bytes in `/s3/usage/report`, and the candidate path in routing policies.
+1. The storage nodes: `/blob/release` with a `/stripe/remove` cause, and with the `/stripe/accept` of a stripe that failed.
 1. The upload service: `/stripe/add`, `/stripe/accept`, `/stripe/remove`, stripe records and placement, the reference count, the incomplete stripe deadline, `/index/add` for an index stored as a piece, and failure domains in routing policies.
 1. Hilt: `/stripe/add` beside `/blob/add` in the catalog write grants, `/stripe/remove` beside `/blob/remove` wherever it is granted, cleanup delegations included, failure domain paths in the admin API that sets a provider's policy, and stored bytes beside object counts.
 1. Ingot: writing, reading and removing stripes, and stored bytes, behind the scheme setting, which is off by default.
@@ -799,7 +809,6 @@ The [survey](./2026-12-erasure-coding/research/erasure-coding-survey.md) behind 
 - **Very small objects stored in the catalog**, in an inline extent holding the encrypted envelope.
 - **BLAKE3 piece digests** with a Bao outboard, so a range read can check what it fetched.
 - **Steering retries** away from a node one client cannot reach.
-- **Releasing accepted pieces of a stripe that failed partway**, when a node fails between the last put and its accept.
 - **Re-encoding**, when a bucket moves to a tier that survives a site. It writes a new stripe, updates the catalog and removes the old stripe.
 - **Several stripes in one `/stripe/add`**, if one call per stripe chunk proves costly.
 
