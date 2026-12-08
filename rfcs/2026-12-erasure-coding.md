@@ -457,7 +457,7 @@ Ingot's catalog segments and their index blobs are stored as copies, whatever th
 
 ## Accounting
 
-Stored bytes are counted _without_ parity or encryption overhead. Egress is the decoded, decrypted bytes served to the S3 client, as `/s3/usage/report` already carries.
+Stored bytes are counted _without_ parity, extra copies or encryption overhead. Egress is the decoded, decrypted bytes served to the S3 client, as `/s3/usage/report` already carries.
 
 Pieces are not listed in the space, so stored bytes cannot be read from the space's blobs. `/s3/usage/report` gains stored bytes, reported as object counts are:
 
