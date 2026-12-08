@@ -20,6 +20,7 @@ Repair is the subject of a separate RFC. This one fixes what repair builds on.
 
 ## Terms
 
+- **Enclosure:** a disk enclosure, one chassis of disks that fails as a unit, such as a JBOD shelf. It is the failure domain that stage 2 spreads a stripe across.
 - **Stripe chunk:** the bytes coded into one stripe. Ingot cuts each object body or multipart part into stripe chunks, as it cuts bodies into blobs today.
 - **Piece:** one of the n blobs a stripe chunk is coded into: k data pieces holding the stripe chunk's bytes, and m parity pieces computed from them.
 - **Cell:** the run of bytes dealt to one data piece before moving to the next. A **row** is one cell for each of the n pieces.
