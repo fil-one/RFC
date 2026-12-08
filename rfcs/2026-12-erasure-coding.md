@@ -355,15 +355,18 @@ A stripe is removed by S, and S names no digest. So this RFC adds a second cause
 
 The record comes from the upload service, which the node does not trust to speak for the space. The node needs no such trust: the space signed S, and only the stripe's own record hashes to S. The arguments of `/blob/release` do not change, and a client removing a stripe sends nothing but S.
 
-A stripe that failed after some of its pieces were accepted was never stored, and the space has no S to remove. So a node accepts a third cause: the [`/stripe/accept`](#stripeaccept) task that failed. The upload service sends that invocation and its receipt with the `/blob/release`. The node MUST check that:
+A stripe that failed after some of its pieces were accepted was never stored, and the space has no S to remove. So a node accepts a third cause: the [`/stripe/accept`](#stripeaccept) task that failed. The upload service sends that invocation, its receipt, and the space's `/stripe/add` invocation with its proofs, with the `/blob/release`. The node MUST check that:
 
-- the invocation and its receipt are signed by the upload service that issued the release, and the receipt is a failure
+- the `/stripe/accept` and its receipt are signed by the upload service that issued the release, and the receipt is a failure
 - the `space` in the task's arguments is the release's space
 - the `/blob/accept` task that made the node's claim on the release's digest for the space is one of those the task names
+- the allocation that claim accepted names the `/stripe/add` as its cause, and the `/stripe/add` is a valid invocation whose subject is the release's space, with a proof chain rooted at the space
 
-The node does not check the expiry of the `/stripe/accept` invocation, which is issued when the stripe is added. Its receipt shows that it ran. A node that holds no accepted claim for the space and digest succeeds and drops nothing.
+The last two checks tie the release to the space. The `/stripe/accept` is the upload service's own invocation, so the accepts it lists show nothing by themselves: it could list the accept of any blob. The allocation shows what the space asked for, so only a piece allocated for a stripe the space added can be released this way. That the stripe failed is the upload service's to say, and the node takes its receipt for it.
 
-That the stripe failed is the upload service's to say, and the node takes its receipt for it. The claim leads back to the space: the node made it for a put into an allocation whose cause is the space's `/stripe/add`.
+Both invocations are issued when the stripe is added, and the stripe can fail long after they expire. The node validates the `/stripe/add` as of the moment before its expiry, and does not check the expiry of the `/stripe/accept`, whose receipt shows that it ran. The upload service keeps the `/stripe/add` and its proofs with its record of the pending stripe.
+
+A node that holds no accepted claim for the space and digest succeeds and drops nothing.
 
 A release that fails any check fails as a release with a bad `/blob/remove` cause does today.
 
