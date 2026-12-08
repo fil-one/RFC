@@ -433,7 +433,7 @@ A coded body lists its stripes in place of blobs, as a list of S and plaintext o
 
 A ranged read finds the stripes that cover the range from their offsets and loads each stripe record from the catalog block store. It maps the plaintext range onto the encryption envelope, as it does for a blob today, then maps the envelope range onto each data piece with the formulas under [The interleaved layout](#the-interleaved-layout). It fetches at most one range from each of the k data pieces, in parallel, and reassembles the cells in order.
 
-When a data piece fails (an error, a timeout or a failed check), the reader fetches parity only for the rows the failed piece covers, decodes those rows, and trims the result. A healthy read fetches no parity.
+When a data piece fails (an error, a timeout or a failed check), the reader reads the rows that hold the rest of the range from k of the remaining pieces, data pieces before parity, decodes the failed piece's cells, and trims the result. A healthy read fetches no parity.
 
 A piece can also fail after part of the response has been sent. Every byte already sent has passed its check, so the reader carries on from the first encryption chunk it has not sent: it asks for the piece again, from the same node or another that holds it, and otherwise reads the rest of the range without that piece. When fewer than k pieces can be read it closes the connection, as a failed blob read does today, and the S3 client retries.
 
