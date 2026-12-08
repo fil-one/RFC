@@ -77,10 +77,12 @@ The scheme for this RFC is systematic Reed-Solomon over GF(2^8). A region that c
 
 The code is defined as follows, and [`klauspost/reedsolomon`] in its default configuration implements it:
 
-- The field is GF(2^8) with the reducing polynomial x^8 + x^4 + x^3 + x^2 + 1 (`0x11D`). Addition is XOR.
-- V is the n × k Vandermonde matrix with V[r][c] = r^c, where r is the row number taken as a field element and 0^0 is 1.
-- The encoding matrix is V multiplied by the inverse of its top k rows. Its top k rows are then the identity, and its last m rows give the parity.
-- Byte j of parity piece p is the sum over the data pieces i of E[k + p][i] × (byte j of data piece i), where E is the encoding matrix.
+- The field is $GF(2^8)$ with the reducing polynomial $x^8 + x^4 + x^3 + x^2 + 1$ (`0x11D`). Addition is XOR.
+- $V$ is the $n \times k$ Vandermonde matrix with $V_{r,c} = r^c$, where $r$ is the row number taken as a field element and $0^0 = 1$.
+- The encoding matrix is $E = V \cdot T^{-1}$, where $T$ is the top $k$ rows of $V$. The top $k$ rows of $E$ are then the identity, and its last $m$ rows give the parity.
+- With $D_i$ for data piece $i$ and $P_p$ for parity piece $p$, byte $j$ of a parity piece is:
+
+$$P_p[j] = \sum_{i=0}^{k-1} E_{k+p,i} \cdot D_i[j]$$
 
 For RS 8+4 the parity rows of the encoding matrix are, in hex:
 
