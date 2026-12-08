@@ -335,6 +335,10 @@ type RemoveOK struct {}
 
 The upload service deletes the stripe record from the space and releases each piece's claim on its node, subject to the reference count. The nodes delete the bytes afterwards, as they do for removed blobs.
 
+The space stops holding S at the receipt, and the releases may finish after it. A [release](#releasing-a-piece) needs the stripe record, and only the upload service holds it. So the upload service MUST keep what each release needs until that release has succeeded: the record, the node of the slot, and the `/stripe/remove` invocation with its proofs. A release that fails is then sent again as it was.
+
+A node checks that the removal it is shown is still valid, so a release can be sent again only until the `/stripe/remove` invocation expires. A node that cannot be reached for longer keeps its piece. `/blob/remove` has the same limit today.
+
 The command is idempotent. Removing a stripe the space does not hold, or has already removed, succeeds. A successful receipt is final, as a `/blob/remove` receipt is: afterwards the space holds no stripe S.
 
 An incomplete stripe cannot be removed with this command, because it has no S. Its `/stripe/accept` task ends it.
@@ -724,7 +728,7 @@ If that fetch fails, the reader needs k = 2 values for each byte position of the
 }
 ```
 
-The upload service deletes the record and invokes `/blob/release` on each of the three nodes, with this invocation as the cause and the stripe record in the metadata of each release. The receipt's result is an empty map.
+The upload service removes the stripe from the space and invokes `/blob/release` on each of the three nodes, with this invocation as the cause and the stripe record in the metadata of each release. It keeps the record with each release until that release succeeds. The receipt's result is an empty map.
 
 ## Rollout
 
@@ -806,6 +810,7 @@ The [survey](./2026-12-erasure-coding/research/erasure-coding-survey.md) behind 
 ## Future work
 
 - **Repair**, in its own RFC: how a lost or wrong piece is found, who rebuilds it, proactive checks of pieces, degraded reads reported as hints, balancing, and how Ingot learns that a piece has moved.
+- **Releasing a piece from a node that could not be reached** before the removal of its stripe expired. The same applies to a removed blob.
 - **Very small objects stored in the catalog**, in an inline extent holding the encrypted envelope.
 - **BLAKE3 piece digests** with a Bao outboard, so a range read can check what it fetched.
 - **Steering retries** away from a node one client cannot reach.
