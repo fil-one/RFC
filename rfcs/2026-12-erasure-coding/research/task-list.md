@@ -10,6 +10,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Store each stripe record as a block in the catalog blockstore, linked from the stripe extent by S, so it ships with the catalog segments.
 - Read path: load the stripe record from the catalog blockstore, map the plaintext range onto the envelope and then onto at most one range in each data piece, and fetch them in parallel. When a data piece fails, fetch parity for only the rows it covers and decode. Check whole pieces against their digests, and rely on the envelope's GCM tags for ranges.
 - Recover a read after part of the response is sent. Keep the offset of the last byte checked and sent. When a piece fails, ask for it again from the same location, then from another, then read the rest of the range from k other pieces with the library's degraded reader, and close the connection only when fewer than k pieces can be read.
+- Open the pieces of the first stripe in the range before answering, and fail with a `ServiceUnavailable` error (503) when fewer than k can be opened.
 - When an encryption chunk fails to decrypt, fetch one parity piece's cells for its rows and decode with each data piece left out in turn until it decrypts. Treat the piece left out as missing and forget its location. Fall back to whole pieces, checked against their digests, when no choice decrypts.
 - Delete path: call `/stripe/remove` wherever a body is retired today (version delete, overwrite, abort, bucket delete).
 - Ship catalog CAR segments and their index blobs as copies, whatever their size.

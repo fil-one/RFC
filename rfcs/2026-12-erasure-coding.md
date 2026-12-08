@@ -437,6 +437,8 @@ When a data piece fails (an error, a timeout or a failed check), the reader read
 
 A piece can also fail after part of the response has been sent. Every byte already sent has passed its check, so the reader carries on from the first encryption chunk it has not sent: it asks for the piece again, from the same node or another that holds it, and otherwise reads the rest of the range without that piece. When fewer than k pieces can be read it closes the connection, as a failed blob read does today, and the S3 client retries.
 
+Ingot opens the pieces of the first stripe in the range before it answers. When fewer than k of them can be opened, the read fails with a `ServiceUnavailable` error (503) and no body, which the S3 client retries.
+
 A stripe stored as copies is read from any one copy, as a blob is today. When that copy fails, the reader tries another.
 
 A piece digest covers the whole piece, so a range read cannot check what it fetched against the digest unless it fetches the whole piece. Range reads of plain blobs have the same limit today. Ingot's envelope carries a GCM tag for each encryption chunk, so altered bytes fail to decrypt. A bucket without encryption has no such check on a range, as today.
