@@ -405,7 +405,7 @@ Placement is recorded. The upload service records the node of each slot when it 
 
 ### Which regions code
 
-Ingot codes when its scheme setting is set, which makes every new write in its region a stripe. Without the setting, writes stay plain blobs, as today. There is no per-bucket choice: each region stores data one way, as the staged plan has it, and an S3 request has nowhere to carry one.
+Ingot codes when its scheme setting is set, which makes every new write in its region a stripe. Without the setting, writes stay plain blobs, as today. There is no per-bucket choice: each region stores data one way, as the staged plan has it, and an S3 request has nowhere to carry one. A later stage that offers a tier per bucket needs a scheme setting for each bucket in Ingot and a routing policy for the bucket's space, and no change to the protocol.
 
 Ingot's scheme and the space's routing policy are set separately, and nothing checks that they fit until a write. Sprue refuses `/stripe/add` with `NoRoutingPolicy` or `InsufficientFailureDomains` before it allocates anything, so a mismatch fails the S3 write with no bytes uploaded, and Ingot reports it as a configuration error. `CandidateUnavailable` is a different case: the policy fits and some of its nodes are out of service, so Ingot fails the write as it does when `/blob/add` returns that error, and the S3 client retries.
 
