@@ -216,7 +216,9 @@ The `scheme` argument uses the same keys as the stripe record and carries the sc
 
 The invocation MUST contain a unique nonce. The `/http/put` key is derived from the task link, as in the trailer hash RFC, and two stripe chunks of the same size and scheme would otherwise share it. An invocation without a nonce MUST fail with the error name `MissingNonce`.
 
-A client that loses the response sends the same invocation again. The upload service MUST answer it with the tasks it first issued and allocate nothing new, for as long as the stripe is pending. Once the `/stripe/accept` task has run, it MUST also answer with that task's receipt and what the receipt names, until the invocation expires. An invocation that expires more than a day after the task ran MAY be answered as a new one after that day. An invocation that failed is tried again when it is sent again.
+The invocation MUST expire, at most an hour after the upload service receives it. The same invocation can be sent again until it expires, and the upload service keeps what it needs to answer it for that long. An invocation that has no expiry, or a later one, MUST fail with the error name `InvalidExpiration`. An upload service MAY allow a minute for an issuer whose clock runs ahead.
+
+A client that loses the response sends the same invocation again. The upload service MUST answer it with the tasks it first issued and allocate nothing new, for as long as the stripe is pending. Once the `/stripe/accept` task has run, it MUST also answer with that task's receipt and what the receipt names, until the invocation expires. An invocation that failed is tried again when it is sent again.
 
 The invocation MUST fail with:
 
