@@ -277,7 +277,7 @@ The upload service is the issuer, audience and subject of the invocation. Each s
 
 ### Running the task
 
-The client streams each piece to its slot's address, hashing it as it sends, and concludes the `/http/put` receipts with `/ucan/conclude`, as for a digest-less blob. It MAY conclude them one at a time or several in one invocation. The upload service records each concluded put and the digest its receipt reports, and accepts nothing yet.
+The client streams each piece to its slot's address, hashing it as it sends, and concludes the `/http/put` receipts with `/ucan/conclude`, as for a digest-less blob. It MAY conclude them one at a time or several in one invocation. It MUST send each `/http/put` invocation alongside its receipt, so the upload service can find the slot the put filled without looking the invocation up. The upload service records each concluded put and the digest its receipt reports, and accepts nothing yet.
 
 When the last of the n puts is concluded, the upload service has a digest for every slot, and runs the task:
 
