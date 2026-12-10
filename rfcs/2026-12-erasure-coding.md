@@ -451,7 +451,9 @@ In a bucket without encryption a write can produce an S the bucket [already hold
 
 ### The catalog
 
-A coded body lists its stripes in place of blobs, as a list of S and plaintext offset pairs. A long list continues in extent blocks under a new extent union key, `/stripeextent/0`, next to `/blobextent/0`. A catalog entry says which kind of body it holds, so old manifests decode unchanged and a reader never has to guess what a digest names.
+A coded body lists its stripes in place of blobs, as a list of S and plaintext offset pairs. Its manifest is written under a new manifest union key, `/objectmanifest/2`, next to `/objectmanifest/1`, and its body holds a stripe list and no blob list. A long list continues in extent blocks under a new extent union key, `/stripeextent/0`, next to `/blobextent/0`.
+
+The union key says which kind of body a catalog entry holds, so old manifests decode unchanged and a reader never has to guess what a digest names. An Ingot that predates stripes fails to decode a coded body's manifest, where a new field on the existing manifest would have it read a body with no blobs.
 
 ### Reading
 
@@ -475,7 +477,17 @@ When no choice decrypts, more than one piece is wrong, and the reader falls back
 
 Ingot calls `/stripe/remove` wherever it releases a blob today: overwrites, version and object deletes, multipart aborts and bucket deletes. Two bodies in a bucket can hold the same S, so Ingot counts the bodies that refer to each S, as it counts references to a blob's digest today, and calls `/stripe/remove` when the last one goes.
 
+The reference rule is the one for blobs, and stripes are added and released by tasks of their own, on a queue separate from the blob queue. A catalog entry's kind says which queue releases what it lists, so a release never has to work out whether a digest is a blob's or a stripe's. Ingot keeps no count for a piece. It removes S, and the upload service decides what happens to each piece, as [Releasing a piece](#releasing-a-piece) describes.
+
 A write counts as a reference before its stripe exists. Ingot hashes every piece as it streams, and the upload service accepts the stripe only when Ingot concludes the last `/http/put`, so Ingot knows S before the upload service does. It records a pending reference to S before it concludes the puts, and a removal of S does nothing while any reference remains, pending ones included. For one S, Ingot never concludes a write and runs a removal at the same time. It orders the add and release of a blob's digest in the same way today. It deletes the encryption parameters for S, which makes the stripe's bytes unreadable even before the nodes delete them.
+
+### The local cache
+
+Ingot keeps a local copy of each blob a PutObject writes, in a file named by the blob's digest, and a read tries the cache before the network. A cached copy lasts an hour from its last read, or until the cache passes its size budget.
+
+A coded PutObject caches the k data pieces of each stripe, each under its own digest, once the stripe is accepted. Parity pieces are not cached, because a healthy read fetches none. A stripe stored as copies caches one file. A read opens each piece by its digest, so it finds a cached piece as it finds a cached blob. A multipart part keeps no local copy, as today.
+
+When Ingot removes a stripe, it evicts each of the stripe's piece digests from the cache. The eviction leaves a file that something else still names: a piece of another stripe, in any space, or a blob with the same digest. A blob and a piece can share a digest in a bucket without encryption, where a blob written before the region coded and a later stripe of copies of the same bytes have the same one.
 
 ### Catalog shipments
 

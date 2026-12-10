@@ -5,7 +5,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 ## ingot
 
 - Write path: cut each part or PutObject body into stripe chunks of k × `max_blob_size` and encode them with the shared coding library. Call `/stripe/add`, stream the n pieces, conclude the n `/http/put` receipts, wait for the `/stripe/accept` receipt, check its S against the one computed from the piece digests, and record S in the manifest. Fail the write when the receipt is a failure.
-- Catalog: a coded body lists its stripes, as S and plaintext offset pairs, in place of blobs, and a long list continues in extent blocks under a new extent union key, `/stripeextent/0`, next to `/blobextent/0`. The entry says which kind of body it holds.
+- Catalog: a coded body lists its stripes, as S and plaintext offset pairs, in place of blobs, and a long list continues in extent blocks under a new extent union key, `/stripeextent/0`, next to `/blobextent/0`. The manifest of a coded body is written under a new manifest union key, `/objectmanifest/2`, and holds a stripe list and no blob list, so the key says which kind of body the entry holds.
 - Encrypt each stripe chunk as a blob is encrypted today and code the whole envelope. Key the encryption parameters row by S and the location rows by piece digest, and delete the row for S when the stripe is removed.
 - Store each stripe record as a block in the catalog blockstore, linked from the stripe extent by S, so it ships with the catalog segments.
 - Read path: load the stripe record from the catalog blockstore, map the plaintext range onto the envelope and then onto at most one range in each data piece, and fetch them in parallel. When a data piece fails, read the rows that hold the rest of the range from k of the remaining pieces, data pieces before parity, and decode. Check whole pieces against their digests, and rely on the envelope's GCM tags for ranges.
@@ -16,7 +16,9 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 - Ship catalog CAR segments and their index blobs as copies, whatever their size.
 - A scheme setting: when set, every new write in the region is coded; when unset, writes stay plain blobs.
 - Store stripe chunks under 5 MiB with the copies scheme: send the bytes to each of the c nodes, and read from any one copy. With the scheme setting on, call `/stripe/add` for everything and never `/blob/add`.
-- Count the bodies that refer to each S, as `blob_refs` counts references to a blob's digest, and call `/stripe/remove` when the last one goes.
+- Count the bodies that refer to each S, as `blob_refs` counts references to a blob's digest, and call `/stripe/remove` when the last one goes. Keep no count for a piece.
+- Add and release stripes with tasks of their own, on a queue separate from the blob queue, sharing the pending reference, expiry and release grace logic. Carry the kind from the manifest to the claims, so the commit that drops the last claim queues the release on the right queue.
+- Cache the k data pieces of each stripe a PutObject writes, each under its own digest, once the stripe is accepted, and one file for a stripe of copies. When a stripe is released, evict each of its piece digests, leaving a file while a piece of another stripe, in any space, or a blob still names the digest.
 - Compute S once the pieces are uploaded and record a pending reference to it before concluding the puts. For one S, never conclude a write and run a removal at the same time, and have a removal do nothing while any reference remains.
 - Record the location of each piece from the `/stripe/accept` receipt. For a stripe the space already holds, these are the locations of the pieces it holds, which may be on other nodes than the write sent to.
 - When a node cannot be reached, fail the S3 write so the S3 client retries.
