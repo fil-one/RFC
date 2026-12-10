@@ -294,15 +294,15 @@ The task MUST fail with:
 
 1. `PutFailed` if the client concludes any `/http/put` with a failure.
 1. `DigestMismatch` if the copies of a copies stripe were put with different digests.
-1. `PieceNotAccepted` if a storage node refuses to accept a piece, as it does when the bytes it received do not match the digest in the put receipt.
+1. `PieceNotAccepted` if a storage node refuses to accept a piece, as it does when the bytes it received do not match the digest in the put receipt, or does not answer.
 1. `StripeExpired` if the [deadline](#incomplete-stripes) passes before the stripe completes.
 1. `StripeExists` if the space came to hold S, from another add of the same data, after nodes had begun to accept the pieces of this one.
 
-When a node cannot be reached, the upload service tries its `/blob/accept` again until the deadline. The accept is idempotent.
+When a node cannot be reached, the upload service tries its `/blob/accept` again for a short time, a few minutes at most, and then fails the task. The accept is idempotent. Any failure a node returns fails the task at once: the client retries the write, and the upload service does not retry it on the client's behalf.
 
 When the task fails, the upload service invokes `/blob/reject` for every allocation that was not accepted. The stripe is no longer pending and has no S, and the client fails the write. The S3 client retries it, and the retry is a new `/stripe/add` with nodes chosen afresh.
 
-A task can fail with `PieceNotAccepted`, `StripeExpired` or `StripeExists` after some nodes accepted their pieces, when a node fails or misbehaves between the last put and its accept. The upload service then invokes `/blob/release` on each node of the stripe, subject to the reference count, with this task as the [cause](#releasing-a-piece). This add stored no S for the space to remove, so the failed task is the reason the node is given.
+A task can fail with `PieceNotAccepted`, `StripeExpired` or `StripeExists` after some nodes accepted their pieces, when a node fails, misbehaves or cannot be reached between the last put and its accept. The upload service then invokes `/blob/release` on each node of the stripe, subject to the reference count, with this task as the [cause](#releasing-a-piece). This add stored no S for the space to remove, so the failed task is the reason the node is given.
 
 ### The receipt
 

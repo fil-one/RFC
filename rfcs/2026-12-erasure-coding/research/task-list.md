@@ -38,7 +38,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
   - fail with `PutFailed` when a put is concluded with a failure, and with `DigestMismatch` when copies were put with different digests
   - when the reported digests give an S the space already holds, accept nothing, reject the new allocations, and succeed with S and the locations of the pieces the space holds
   - otherwise accept every piece on its node, store the record and placement, and succeed with S and the location commitments
-  - retry an accept on a node that cannot be reached until the deadline, and fail with `PieceNotAccepted` when a node refuses a piece
+  - retry an accept on a node that cannot be reached for a short time, and fail with `PieceNotAccepted` when it still does not answer or when a node refuses a piece
   - on any failure, reject the allocations that were not accepted
   - return the receipt in the `/ucan/conclude` response that completes the stripe, and serve it by task link
 - For one S in one space, accept and remove one at a time.
