@@ -53,7 +53,7 @@ Drawn from [rfc-checklist.md](./rfc-checklist.md) and the [RFC draft](../../2026
 ## libforge
 
 - Capability definitions for `/stripe/add`, `/stripe/accept` and `/stripe/remove`: the scheme union in the add arguments, one promise on the `/stripe/accept` task in the add receipt, and S with the location commitments in the accept receipt.
-- The error names of `/stripe/accept`: `PutFailed`, `DigestMismatch`, `PieceNotAccepted` and `StripeExpired`.
+- The error names of `/stripe/accept`: `PutFailed`, `DigestMismatch`, `PieceNotAccepted`, `StripeExpired` and `StripeExists`.
 - `/blob/release` documented with its second cause, a `/stripe/remove` invocation, with the stripe record in the release's metadata under the key `record`.
 - A failure domain path in the routing policy candidate, and a spread level in the `/routing/put` arguments.
 - The `InvalidPath` error name for `/routing/put`.

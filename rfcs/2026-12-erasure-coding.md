@@ -296,12 +296,13 @@ The task MUST fail with:
 1. `DigestMismatch` if the copies of a copies stripe were put with different digests.
 1. `PieceNotAccepted` if a storage node refuses to accept a piece, as it does when the bytes it received do not match the digest in the put receipt.
 1. `StripeExpired` if the [deadline](#incomplete-stripes) passes before the stripe completes.
+1. `StripeExists` if the space came to hold S, from another add of the same data, after nodes had begun to accept the pieces of this one.
 
 When a node cannot be reached, the upload service tries its `/blob/accept` again until the deadline. The accept is idempotent.
 
 When the task fails, the upload service invokes `/blob/reject` for every allocation that was not accepted. The stripe is no longer pending and has no S, and the client fails the write. The S3 client retries it, and the retry is a new `/stripe/add` with nodes chosen afresh.
 
-A task can fail with `PieceNotAccepted` or `StripeExpired` after some nodes accepted their pieces, when a node fails or misbehaves between the last put and its accept. The upload service then invokes `/blob/release` on each node of the stripe, subject to the reference count, with this task as the [cause](#releasing-a-piece). The stripe has no S for the space to remove, so the failed task is the reason the node is given.
+A task can fail with `PieceNotAccepted`, `StripeExpired` or `StripeExists` after some nodes accepted their pieces, when a node fails or misbehaves between the last put and its accept. The upload service then invokes `/blob/release` on each node of the stripe, subject to the reference count, with this task as the [cause](#releasing-a-piece). This add stored no S for the space to remove, so the failed task is the reason the node is given.
 
 ### The receipt
 
@@ -314,6 +315,8 @@ The client already holds every digest, because it hashed every piece as it sent 
 S follows from the scheme, the size and the piece digests, so the same bytes stored twice with the same scheme give the same S. This happens with data stored without encryption. An encrypted envelope differs on every write.
 
 When the reported digests give an S the space already holds, the upload service accepts none of the new pieces. It invokes `/blob/reject` for each new allocation, keeps the record and placement it has, and the task succeeds with S and the location commitments of the pieces the space holds. The space holds S once, however many times it was added, and one `/stripe/remove` removes it.
+
+The upload service may find that the space holds S only after some nodes accepted pieces for this add: a node could not be reached, and another add of the same data completed before the accept was tried again. The task then fails with `StripeExists`, so that the pieces accepted for this add are [released](#releasing-a-piece). The space still holds S, and a client that adds the data again gets the stripe the space holds.
 
 The check uses digests the client reported, and that is safe. A client that reports the digests of a stripe its space holds, having sent other bytes, gets back the stripe the space holds and has its new bytes dropped.
 
