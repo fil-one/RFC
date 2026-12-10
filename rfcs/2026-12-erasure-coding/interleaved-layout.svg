@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 336" role="img" aria-label="A stripe chunk of nine and a half cells dealt across four data pieces and two parity pieces, one row at a time" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">
+  <rect width="700" height="336" fill="#ffffff"/>
+
+  <!-- the stripe chunk as it arrives -->
+  <text x="375" y="24" text-anchor="middle" fill="#111827">The stripe chunk, in the order its bytes arrive</text>
+  <g fill="#dbeafe" stroke="#2563eb" stroke-width="1.25">
+    <rect x="128" y="36" width="52" height="28"/>
+    <rect x="180" y="36" width="52" height="28"/>
+    <rect x="232" y="36" width="52" height="28"/>
+    <rect x="284" y="36" width="52" height="28"/>
+    <rect x="336" y="36" width="52" height="28"/>
+    <rect x="388" y="36" width="52" height="28"/>
+    <rect x="440" y="36" width="52" height="28"/>
+    <rect x="492" y="36" width="52" height="28"/>
+    <rect x="544" y="36" width="52" height="28"/>
+    <rect x="596" y="36" width="26" height="28"/>
+  </g>
+  <g fill="#111827" text-anchor="middle">
+    <text x="154" y="55">1</text>
+    <text x="206" y="55">2</text>
+    <text x="258" y="55">3</text>
+    <text x="310" y="55">4</text>
+    <text x="362" y="55">5</text>
+    <text x="414" y="55">6</text>
+    <text x="466" y="55">7</text>
+    <text x="518" y="55">8</text>
+    <text x="570" y="55">9</text>
+    <text x="609" y="55" font-size="11">10</text>
+  </g>
+  <g stroke="#9ca3af" stroke-width="1.25" fill="none">
+    <path d="M375 70 L375 84"/>
+    <path d="M370 79 L375 85 L380 79"/>
+  </g>
+
+  <!-- one outline per piece -->
+  <g fill="#f9fafb" stroke="#6b7280" stroke-width="1.25">
+    <rect x="65" y="90" width="100" height="202" rx="6"/>
+    <rect x="169" y="90" width="100" height="202" rx="6"/>
+    <rect x="273" y="90" width="100" height="202" rx="6"/>
+    <rect x="377" y="90" width="100" height="202" rx="6"/>
+    <rect x="481" y="90" width="100" height="202" rx="6"/>
+    <rect x="585" y="90" width="100" height="202" rx="6"/>
+  </g>
+
+  <!-- column headings -->
+  <g fill="#111827" text-anchor="middle">
+    <text x="115" y="117">Piece 1</text>
+    <text x="219" y="117">Piece 2</text>
+    <text x="323" y="117">Piece 3</text>
+    <text x="427" y="117">Piece 4</text>
+    <text x="531" y="109">Piece 5</text><text x="531" y="125" fill="#b45309">parity</text>
+    <text x="635" y="109">Piece 6</text><text x="635" y="125" fill="#b45309">parity</text>
+  </g>
+
+  <!-- row labels -->
+  <g fill="#4b5563" text-anchor="end">
+    <text x="56" y="163">Row 1</text>
+    <text x="56" y="215">Row 2</text>
+    <text x="56" y="267">Row 3</text>
+  </g>
+
+  <!-- data cells -->
+  <g fill="#dbeafe" stroke="#2563eb" stroke-width="1.25">
+    <rect x="70" y="136" width="90" height="44"/>
+    <rect x="174" y="136" width="90" height="44"/>
+    <rect x="278" y="136" width="90" height="44"/>
+    <rect x="382" y="136" width="90" height="44"/>
+    <rect x="70" y="188" width="90" height="44"/>
+    <rect x="174" y="188" width="90" height="44"/>
+    <rect x="278" y="188" width="90" height="44"/>
+    <rect x="382" y="188" width="90" height="44"/>
+    <rect x="70" y="240" width="90" height="44"/>
+    <rect x="174" y="240" width="90" height="22"/>
+  </g>
+  <!-- empty cells in the short last row -->
+  <g fill="none" stroke="#9ca3af" stroke-width="1.25" stroke-dasharray="4 3">
+    <rect x="278" y="240" width="90" height="44"/>
+    <rect x="382" y="240" width="90" height="44"/>
+  </g>
+  <g fill="#111827" text-anchor="middle">
+    <text x="115" y="163">cell 1</text>
+    <text x="219" y="163">cell 2</text>
+    <text x="323" y="163">cell 3</text>
+    <text x="427" y="163">cell 4</text>
+    <text x="115" y="215">cell 5</text>
+    <text x="219" y="215">cell 6</text>
+    <text x="323" y="215">cell 7</text>
+    <text x="427" y="215">cell 8</text>
+    <text x="115" y="267">cell 9</text><text x="219" y="256" font-size="12">cell 10</text>
+  </g>
+
+  <!-- parity cells -->
+  <g fill="#fde68a" stroke="#b45309" stroke-width="1.25">
+    <rect x="486" y="136" width="90" height="44"/>
+    <rect x="590" y="136" width="90" height="44"/>
+    <rect x="486" y="188" width="90" height="44"/>
+    <rect x="590" y="188" width="90" height="44"/>
+    <rect x="486" y="240" width="90" height="44"/>
+    <rect x="590" y="240" width="90" height="44"/>
+  </g>
+  <g fill="#111827" text-anchor="middle" font-size="12">
+    <text x="531" y="163">from 1 to 4</text><text x="635" y="163">from 1 to 4</text>
+    <text x="531" y="215">from 5 to 8</text><text x="635" y="215">from 5 to 8</text>
+    <text x="531" y="267">from 9 and 10</text><text x="635" y="267">from 9 and 10</text>
+  </g>
+
+  <text x="375" y="318" text-anchor="middle" fill="#4b5563" font-size="12">Each column is one piece, stored on its own node</text>
+</svg>
