@@ -423,7 +423,7 @@ The upload service makes this check against every candidate of the policy, wheth
 
 Among the placements the rule allows, the upload service chooses nodes by their weights, as it does for a blob.
 
-Placement is recorded. The upload service records the node of each slot when it allocates, and only the upload service changes placement, through repair or balancing. Ingot keeps the location of each piece it writes, from the `/stripe/accept` receipt, as a cache.
+Placement is recorded. The upload service records the node of each slot when it allocates, and only the upload service changes placement, through repair or balancing. Ingot keeps the location of each piece it writes, from the `/stripe/accept` receipt, and reads from it. Until repair can tell Ingot that a piece has moved, that record is the only one Ingot has, so Ingot does not discard a location on a node's answer.
 
 ## Ingot
 
@@ -447,6 +447,8 @@ Ingot encrypts each stripe chunk before coding it, exactly as it encrypts a blob
 
 For each stripe chunk Ingot encrypts the bytes, codes the envelope with the interleaved layout, calls `/stripe/add`, streams the n pieces, concludes the n puts, and waits for the `/stripe/accept` receipt. With the copies scheme there is no coding, and Ingot streams the envelope to each of the c nodes. When the receipt is a success, Ingot checks its S against the one it computed, stores the stripe record, keys the encryption parameters by S, records the location of each piece from the receipt, and commits the catalog entry. When the receipt is a failure, Ingot fails the write.
 
+A multipart part is acknowledged before its stripes are accepted. UploadPart answers once the pieces are stored on their nodes, as it answers today once a part's blobs are. Ingot then concludes the puts and waits for the receipt in the background, while the client uploads other parts. Complete commits a part only when its stripes are accepted. A part with a stripe that failed is refused at Complete, and the client uploads that part again.
+
 In a bucket without encryption a write can produce an S the bucket [already holds](#a-stripe-the-space-already-holds). The receipt then names the locations of the pieces the space holds, which may be on other nodes than the ones this write sent to, and Ingot records the locations the receipt gives.
 
 ### The catalog
@@ -459,19 +461,23 @@ The union key says which kind of body a catalog entry holds, so old manifests de
 
 A ranged read finds the stripes that cover the range from their offsets and loads each stripe record from the catalog block store. It maps the plaintext range onto the encryption envelope, as it does for a blob today, then maps the envelope range onto each data piece with the formulas under [The interleaved layout](#the-interleaved-layout). It fetches at most one range from each of the k data pieces, in parallel, and reassembles the cells in order.
 
-When a data piece fails (an error, a timeout or a failed check), the reader reads the rows that hold the rest of the range from k of the remaining pieces, data pieces before parity, decodes the failed piece's cells, and trims the result. A healthy read fetches no parity.
+A data piece fails when its node does not answer, stalls, answers that it does not hold the piece, or reports an internal error of its own, and when the piece fails a check. The reader then reads the rows that hold the rest of the range from k of the remaining pieces, data pieces before parity, decodes the failed piece's cells, and trims the result. A healthy read fetches no parity. Any other error fails the read as itself, because every node would give the same answer.
 
-A piece can also fail after part of the response has been sent. Every byte already sent has passed its check, so the reader carries on from the first encryption chunk it has not sent: it asks for the piece again, from the same node or another that holds it, and otherwise reads the rest of the range without that piece. When fewer than k pieces can be read it closes the connection, as a failed blob read does today, and the S3 client retries.
+Ingot waits 5 seconds for a node's first byte and 15 seconds for a stream that has stopped, and both are settings. It remembers, for the rest of the request, a node that did not answer, stalled or reported an internal error, so the later stripes of a body read around that node's pieces without waiting for it. A node that answers that it does not hold a piece is skipped for that piece only, since it may hold others.
+
+A piece can also fail after part of the response has been sent. Every byte already sent has passed its check, so the reader carries on from the first encryption chunk it has not sent: it asks for the piece from another node that holds it, when there is one, and otherwise reads the rest of the range without that piece. When fewer than k pieces can be read it closes the connection, as a failed blob read does today, and the S3 client retries.
 
 Ingot opens the pieces of the first stripe in the range before it answers. When fewer than k of them can be opened, the read fails with a `ServiceUnavailable` error (503) and no body, which the S3 client retries.
 
-A stripe stored as copies is read from any one copy, as a blob is today. When that copy fails, the reader tries another.
+A stripe stored as copies is read from one copy, as a blob is today. The reader takes the copies in a random order for each read, so reads spread across the nodes that hold them. When a copy fails or stalls, it moves to the next and carries on from the byte it reached, and it tries each copy once.
+
+The reader moves to another copy for the same failures that make it read around a piece of a coded stripe, and any other error fails the read. A node that says it does not hold a piece is logged, and Ingot keeps the location it recorded.
 
 A piece digest covers the whole piece, so a range read cannot check what it fetched against the digest unless it fetches the whole piece. Range reads of plain blobs have the same limit today. Ingot's envelope carries a GCM tag for each encryption chunk, so altered bytes fail to decrypt. A bucket without encryption has no such check on a range, as today.
 
-A failed tag says that some fetched range was wrong, and does not say which piece it came from. When an encryption chunk fails to decrypt, the reader first looks for one wrong piece. It fetches one parity piece's cells for the rows that hold the chunk, and decodes those rows with each data piece left out in turn until the chunk decrypts. That is at most k decodes of a few rows, quick enough to finish inside the response. The piece left out when the chunk decrypts is the wrong one, and the reader treats it as missing for the rest of the read.
+A failed tag says that some fetched range was wrong, and does not say which piece it came from. When an encryption chunk fails to decrypt, the reader first looks for one wrong piece. It fetches one parity piece's cells for the rows that hold the chunk, and decodes those rows with each data piece left out in turn until the chunk decrypts. That is at most k decodes of a few rows, quick enough to finish inside the response. The piece left out when the chunk decrypts is the wrong one. The reader reads the rest of the stripe without it, and does not use that piece's node again in the request. A copy that fails a tag is handled the same way: the reader moves to a copy on another node.
 
-When no choice decrypts, more than one piece is wrong, and the reader falls back to whole pieces for that stripe. It fetches a whole piece, checks it against its digest in the stripe record, and treats a piece that fails as missing. Once it holds k pieces that passed, it decodes the rows it needs and decrypts again. The fallback reads up to n whole pieces, and happens only when more than one node returns wrong bytes.
+When no choice decrypts, more than one piece is wrong, and the read fails as a blob that returns wrong bytes does today. Finding the wrong pieces then means checking whole pieces against their digests in the stripe record, up to n pieces of about 254 MiB each for a full stripe. That is too much to do inside a response, and it belongs to repair. Ingot logs the stripe as needing repair.
 
 ### Removing
 
