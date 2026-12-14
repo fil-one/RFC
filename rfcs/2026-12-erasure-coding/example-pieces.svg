@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 730 372" role="img" aria-label="The three pieces of the RS 2+1 example drawn to scale, with the range read at offset 1,451,424" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">
+  <rect width="730" height="372" fill="#ffffff"/>
+
+  <!-- one outline per piece -->
+  <g fill="#f9fafb" stroke="#6b7280" stroke-width="1.25">
+    <rect x="105" y="20" width="140" height="312.0" rx="6"/>
+    <rect x="275" y="20" width="140" height="312.0" rx="6"/>
+    <rect x="445" y="20" width="140" height="312.0" rx="6"/>
+  </g>
+  <g fill="#111827" text-anchor="middle">
+    <text x="175" y="42">Piece 1</text>
+    <text x="345" y="42">Piece 2</text>
+    <text x="515" y="42">Piece 3 <tspan fill="#b45309">parity</tspan></text>
+  </g>
+  <g fill="#4b5563" text-anchor="middle" font-size="12">
+    <text x="175" y="62">1,951,424 bytes</text>
+    <text x="345" y="62">1,048,576 bytes</text>
+    <text x="515" y="62">1,951,424 bytes</text>
+  </g>
+
+  <!-- row labels -->
+  <g fill="#4b5563" text-anchor="end">
+    <text x="96" y="145.0">Row 1</text>
+    <text x="96" y="260.7">Row 2</text>
+  </g>
+
+  <!-- cells, heights to scale -->
+  <g fill="#dbeafe" stroke="#2563eb" stroke-width="1.25">
+    <rect x="110" y="80" width="130" height="120.0"/>
+    <rect x="280" y="80" width="130" height="120.0"/>
+    <rect x="110" y="204.0" width="130" height="103.3"/>
+  </g>
+  <g fill="none" stroke="#9ca3af" stroke-width="1.25" stroke-dasharray="4 3">
+    <rect x="280" y="204.0" width="130" height="103.3"/>
+  </g>
+  <g fill="#fde68a" stroke="#b45309" stroke-width="1.25">
+    <rect x="450" y="80" width="130" height="120.0"/>
+    <rect x="450" y="204.0" width="130" height="103.3"/>
+  </g>
+  <g fill="#111827" text-anchor="middle" font-size="12">
+    <text x="175" y="136">cell 1</text><text x="175" y="154">1,048,576</text>
+    <text x="345" y="136">cell 2</text><text x="345" y="154">1,048,576</text>
+    <text x="515" y="136">from cells 1 and 2</text><text x="515" y="154">1,048,576</text>
+    <text x="175" y="222">cell 3</text><text x="175" y="238">902,848</text>
+    <text x="515" y="222">from cell 3</text><text x="515" y="238">902,848</text>
+    <text x="345" y="226.0" fill="#6b7280">no bytes,</text><text x="345" y="241.0" fill="#6b7280">read as zeros</text>
+  </g>
+
+  <!-- the range read in step 7, and the same offsets in the other pieces -->
+  <rect x="110" y="248.1" width="130" height="4" fill="#1d4ed8"/>
+  <rect x="280" y="248.1" width="130" height="4" fill="#9ca3af"/>
+  <rect x="450" y="248.1" width="130" height="4" fill="#b45309"/>
+  <path d="M584 250.1 L598 250.1" stroke="#4b5563" stroke-width="1.25"/>
+  <text x="602" y="246.1" fill="#111827" font-size="12">the read, at</text>
+  <text x="602" y="261.1" fill="#111827" font-size="12">offset 1,451,424</text>
+
+  <text x="345" y="358" text-anchor="middle" fill="#4b5563" font-size="12">Heights to scale. Piece 3 alone rebuilds the read, since piece 2 has no bytes in row 2.</text>
+</svg>
