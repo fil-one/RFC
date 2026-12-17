@@ -1905,12 +1905,24 @@ switchover](#planned-switchover)). Piri and Ingot still start after Postgres is 
 
 ### Joining and rejoining OpenBao
 
-`join-openbao.sh` starts OpenBao on an empty store before the join, when no permit exists yet. The
-script opens the gate itself, after it has verified that the control volume is mounted and the store
-is empty. It records the join in a durable marker, so that a join that failed halfway can run again.
-The rejoin of the old active machine becomes a mode of the same script, which moves the old store
-aside and removes the permit. The runbook does both by hand today
-(`docs/runbook/add-machine-to-node.md`).
+`join-openbao.sh` starts OpenBao before the join, when no permit exists yet, so the script opens the
+gate itself. It first verifies that the control volume is mounted and that the store holds no data.
+
+- **The test.** An empty directory is the wrong test. Every start of OpenBao writes `vault.db` and
+  `raft/raft.db`, also on a store that was never initialised or joined, so a failed first attempt
+  leaves files behind. The script searches both files for the key `core/seal-config` while OpenBao
+  is stopped.
+- **A store without the key holds nothing.** The script moves it aside, then starts OpenBao and
+  joins. Moving it aside also clears a join that was interrupted before the leader's data arrived,
+  which no later join can complete on the same files.
+- **A store with the key holds data.** The key does not tell a non-voter of this node from an old
+  voter, so the script refuses to start on it.
+- **The join marker.** A join interrupted after the leader's data arrived leaves a store with the
+  key. The script writes a durable marker before it opens the gate. A second run that finds the
+  marker starts that store, which unseals by itself, and reads it back as a non-voter.
+- **The rejoin** of the old active machine is a mode of the same script, which moves the old store
+  aside and removes the permit. The runbook does both by hand today
+  (`docs/runbook/add-machine-to-node.md`).
 
 ### Local state of Ingot and Piri
 
@@ -2005,10 +2017,21 @@ host.
 | A sealed or restarting member | Refuses the connection |
 | More than 2,800 samples through three restarts and the promotion | No unpromoted member answered as leader, and no promoted one as a follower |
 
+**The store of an OpenBao that joins**, with OpenBao 2.7.3 and staging's configuration on one Docker
+host.
+
+| Question | Result |
+| --- | --- |
+| A start on an empty directory, never initialised or joined | Writes `vault.db`, `raft/raft.db` and `raft/snapshots`, with no node name, address or `core/` key in them |
+| A join that fails: leader unreachable or hung, wrong certificate, the seal's OpenBao paused, seal token revoked | Leaves only those files; the leader never lists the joiner, and nothing retries by itself |
+| A second join once the leader and the seal's OpenBao answer | Succeeds on the same store |
+| A join stopped within 20 ms of returning | `raft.db` names both machines and holds no data; the store stays sealed, and every later join fails with "cluster already has state" |
+| An empty directory in place of that store | Joins at once, with no `remove-peer` on the leader |
+| A join stopped 1 to 3 s after returning | Holds the leader's data and unseals by itself at the next start |
+| `core/seal-config` in `vault.db` or `raft/raft.db` | Present in every store that held data, absent in every other |
+
 ### Open points of the runtime role
 
-- **What an OpenBao that was never initialised writes into its Raft directory.** The emptiness test
-  of the join depends on it.
 - **Provisioning a new node with two machines.** `provision-platform.sh` starts OpenBao and Postgres
   on empty stores, which the gates and the claim refuse. It needs a first-machine form of the claim.
 - **`postgres-init` on a standby.** It runs `ALTER ROLE`, which a read-only standby refuses, so it
