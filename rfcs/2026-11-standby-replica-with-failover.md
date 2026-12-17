@@ -1783,8 +1783,9 @@ Ingot at 3942598.
 ### The role is a systemd target
 
 `filone-active.target` is the role. No unit wants it and it has no `[Install]` section, so it is
-inactive after every boot and cannot be enabled. Two commands start it: `resume`, on a machine that
-held the role before, and the promotion.
+inactive after every boot and cannot be enabled. Three things start it: the promotion, the `resume`
+command on a machine that held the role before, and reconcile on such a machine once its peer has
+answered (see [Asking the peer](#asking-the-peer)).
 
 - **The claim.** `filone-claim.service` is part of the target. Starting it runs the claim, which
   checks the machine's disk and opens the gates described below. Stopping it runs the release, which
@@ -1824,7 +1825,8 @@ because a container that Docker killed at shutdown restarts at the next daemon s
   each gate file before it stops the container, so nothing can start it again.
 - **Reconcile.** A service whose gate is closed leaves the Compose project through an override file,
   the way `without-postgres.yml` works today. Reconcile and the deploys then skip it, and the pass
-  succeeds.
+  succeeds. Compose refuses a project in which every service is held, so reconcile skips the whole
+  apps project on a machine without the role.
 
 A node with a single machine gets no gate binds and no override files.
 
@@ -1836,7 +1838,7 @@ promote` on a running standby.
 | The disk shows | Gates opened at boot | The machine is |
 | --- | --- | --- |
 | `standby.signal` and the non-voter permit | Postgres, OpenBao | a standby |
-| A primary's cluster and no permit | none | held, and asks its peer |
+| A primary's cluster and no permit | none | held, and asks its peer unless it has a stand-down record |
 | An empty store or a missing volume | none | held until an operator acts |
 
 A held machine runs no Postgres, no OpenBao and no apps, and its reconcile passes still succeed.
@@ -1859,8 +1861,8 @@ verifies the pinned certificate. Reconcile repeats the question on every pass.
 - **The stand-down record.** An operator can take the role from a machine that keeps running, for
   maintenance or as a fence over SSH where the machine cannot be powered off. That command writes a
   durable record on the control volume before it stops the target. A machine with the record never
-  takes the role by itself, and only `resume` removes it. The release cannot write the record,
-  because it also runs at every clean shutdown.
+  takes the role by itself. `resume` removes the record, and so does a later promotion of that
+  machine. The release cannot write the record, because it also runs at every clean shutdown.
 - **`resume`** is the manual path. An operator who has confirmed that the other machine was not
   promoted runs it on the held machine, and it starts the target.
 - **The same question guards the operator's commands.** `resume` refuses while the peer answers as
@@ -1926,17 +1928,18 @@ current.
 - **Ingot: empty the data directory.** This is required. Ingot's recovery adopts the segment files
   it finds on disk. Files from an earlier term are shipped again as duplicates. When the other
   machine has since deleted a bucket and created one with the same name, the old bucket's catalog
-  blocks are shipped into the new bucket's space. An empty directory loses nothing: every catalog
-  block of an acknowledged write is in `ingot.catalog_journal`, written in the same transaction as
-  the bucket's root, and Ingot rebuilds the unshipped segments from it at start. The cache refills
-  from new writes only. The promotion deletes the directory's contents and keeps the directory,
-  which is a bind mount.
+  blocks are shipped into the new bucket's space. Both cases are read in the code and not
+  reproduced. An empty directory loses nothing: every catalog block of an acknowledged write is in
+  `ingot.catalog_journal`, written in the same transaction as the bucket's root, and Ingot rebuilds
+  the unshipped segments from it at start. The cache refills from new writes only. The promotion
+  deletes the directory's contents and keeps the directory, which is a bind mount.
 - **Piri: delete five files by name.** They are `piri-config.toml`, `piri-init.stamp`,
   `piri-init.failed`, `piri-config.toml.before-init` and `allow-new-proof-set`. The entrypoint then
   runs `piri init --require-existing-proof-set`, which reads the proof set from the promoted
   database. A leftover `allow-new-proof-set` beside a missing configuration would let init create a
-  second proof set. Everything else stays. That includes the keystore, which init fills again from
-  the wallet key in OpenBao, and on staging the blobs, which live in the same directory.
+  second proof set. Everything else stays. That includes the keystore, where init imports the wallet
+  key from OpenBao again over the same entry, and on staging the blobs, which live in the same
+  directory.
 
 ### Limits
 
@@ -1946,6 +1949,16 @@ current.
   follow-up work.
 - **A promotion without the fence.** The question to the peer is asked by a machine that boots. A
   machine that is running never asks it.
+- **An A that boots during the promotion.** Between the fence and B's `peers.json`, B still answers
+  `is_self: false`. An A that is powered on in that window takes the role back, and B's guard can
+  pass in the 16 to 26 seconds before A's OpenBao leads again. The window is short, because the
+  promotion of OpenBao follows the fence at once and A's first reconcile pass runs a minute after
+  its boot. Nothing closes it.
+- **Both machines down.** Neither answers the other, so both stay held and an operator runs `resume`
+  on one of them. After a failover and before the rebuild, the old active machine still shows a
+  primary's cluster and no permit. With its peer down, `resume` is not refused there, and it would
+  start the apps on the old database. The operator has to pick the machine that held the role last.
+  Postgres's timeline tells the two apart, and whether `resume` should compare it is open.
 
 ### Operating rules
 
@@ -1956,11 +1969,12 @@ current.
 - **Start the role only with `resume` or the promotion.** Never create a gate file, start the target
   or start one of the role's containers by hand.
 - **Finish an interrupted promotion before the old active machine is powered on.**
+- **After both machines were down, run `resume` on the machine that held the role last.**
 
 ### Measurements for the runtime role
 
 **systemd 255 and Docker Engine 29.10.2** on Ubuntu 24.04 in a nested VM. The containers were
-started with `docker run` and a bind mount. Each case ran once, the soft reboot twice.
+started with `docker run` and a bind mount. Each case ran once.
 
 | Question | Result |
 | --- | --- |
