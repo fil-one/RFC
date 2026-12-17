@@ -1759,3 +1759,263 @@ Phase 2 adds:
 - [OpenBao: `operator raft` commands](https://openbao.org/docs/commands/operator/raft/)
 - Caddy 2.11: the ACME HTTP challenge handler in `modules/caddyhttp/server.go` and
   `modules/caddytls/tls.go`
+
+## Appendix B: Claude's proposal for the runtime role in Phase 1
+
+This appendix proposes how a machine in Phase 1 knows whether it holds the active role. It answers
+three open questions of Appendix A: [The runtime role in Phase 1](#the-runtime-role-in-phase-1), the
+machine that boots again under [Fencing an unresponsive machine in Phase
+1](#fencing-an-unresponsive-machine-in-phase-1), and [State left on a machine that was active
+before](#state-left-on-a-machine-that-was-active-before). It also replaces the order of steps under
+[Unplanned failover](#unplanned-failover) and [Planned switchover](#planned-switchover).
+
+- **Every machine boots without the role.** The role is a systemd target that nothing starts at
+  boot.
+- **Docker cannot start the role's containers on a machine without the role.** Each container needs
+  a gate file on tmpfs, and Docker refuses the start while the file is missing.
+- **A machine that rebooted while active asks its peer.** It takes the role back by itself when the
+  peer's OpenBao says it was not promoted. With no answer it stays stopped until an operator acts.
+- **OpenBao is promoted first.** The peer's answer is then true from the first step of a promotion.
+
+Nothing here is implemented. The code references are to infra-nodes at 3c315ec, Piri at cbaf632 and
+Ingot at 3942598.
+
+### The role is a systemd target
+
+`filone-active.target` is the role. No unit wants it and it has no `[Install]` section, so it is
+inactive after every boot and cannot be enabled. Two commands start it: `resume`, on a machine that
+held the role before, and the promotion.
+
+- **The claim.** `filone-claim.service` is part of the target. Starting it runs the claim, which
+  checks the machine's disk and opens the gates described below. Stopping it runs the release, which
+  closes the gates and stops the role's containers. The unit is ordered after `docker.service`
+  without requiring it, and it stayed active through a restart of Docker.
+- **The disk check.** The claim refuses unless the disk shows a machine that held the role or was
+  just promoted: a Postgres cluster without `standby.signal`, which rules out an empty directory,
+  and no non-voter permit for OpenBao.
+- **Readers.** Reconcile and the deploy scripts ask one function, `machine_is_active`. It is true on
+  a node with a single machine, so those nodes behave as they do today. The single-writer timers
+  stay enabled on both machines. Their services, the OpenBao snapshot and the Postgres base backup,
+  run the same test in an `ExecCondition`.
+- **Why a target.** A soft reboot (`systemctl soft-reboot`) keeps `/run`, so a flag file there
+  survives it. The target was inactive after a soft reboot, a full reboot and a hard reset.
+
+### Gate files
+
+Docker starts every container that has a restart policy when its daemon starts, before any of our
+scripts run. Stopping the containers at release is therefore not enough: after a hard reset the
+release never ran, and Docker tried to start all of them. `restart: on-failure` does not help,
+because a container that Docker killed at shutdown restarts at the next daemon start.
+
+- **The mechanism.** Each container of the role bind-mounts a gate file with `create_host_path:
+  false`. The files are `openbao`, `postgres` and `apps` in `/run/fil-one/gate`, and `apps` covers
+  Ingot, the Piris and the RAG apps. With the file missing, Docker makes one attempt at daemon
+  start, fails it and does not retry. `docker start` and `docker compose up` are refused the same
+  way.
+- **The directory** is a tmpfs of its own, mounted from `/etc/fstab`, so it is empty after every
+  kind of reboot. A unit ordered before Docker also deletes every gate file at boot.
+- **Standby starts.** The same unit then opens the two gates a standby needs, each on evidence from
+  the disk. It never opens the apps gate.
+  - Postgres: its cluster holds `standby.signal`, so it can only start as a replica.
+  - OpenBao: a permit file on the control volume says that this store was read back as a non-voter.
+    The join writes the permit after it has read `voter: false`, and every promotion removes it
+    first. A missing permit, or an unmounted volume, keeps OpenBao stopped.
+- **The role.** The claim opens all three gates and starts OpenBao and Postgres. The release removes
+  each gate file before it stops the container, so nothing can start it again.
+- **Reconcile.** A service whose gate is closed leaves the Compose project through an override file,
+  the way `without-postgres.yml` works today. Reconcile and the deploys then skip it, and the pass
+  succeeds.
+
+A node with a single machine gets no gate binds and no override files.
+
+The gate controls starts only. It does not stop a hand-run `pg_ctl promote` or `bao operator raft
+promote` on a running standby.
+
+### A machine that boots
+
+| The disk shows | Gates opened at boot | The machine is |
+| --- | --- | --- |
+| `standby.signal` and the non-voter permit | Postgres, OpenBao | a standby |
+| A primary's cluster and no permit | none | held, and asks its peer |
+| An empty store or a missing volume | none | held until an operator acts |
+
+A held machine runs no Postgres, no OpenBao and no apps, and its reconcile passes still succeed.
+This is how a fenced A boots for its rebuild without acting.
+
+### Asking the peer
+
+A held machine whose disk shows that it held the role asks the other machine's OpenBao whether that
+machine was promoted. It calls `sys/leader` on the peer link's TLS port, without a token, and
+verifies the pinned certificate. Reconcile repeats the question on every pass.
+
+| The peer answers | Meaning | The held machine |
+| --- | --- | --- |
+| `is_self: false` | Not promoted | Starts the target |
+| `is_self: true` | Promoted | Stays held |
+| Nothing | Down, sealed, restarting or unreachable | Stays held |
+
+- **Only `is_self` counts.** An unpromoted peer keeps naming the stopped machine in
+  `leader_address`, so the check ignores that field.
+- **The stand-down record.** An operator can take the role from a machine that keeps running, for
+  maintenance or as a fence over SSH where the machine cannot be powered off. That command writes a
+  durable record on the control volume before it stops the target. A machine with the record never
+  takes the role by itself, and only `resume` removes it. The release cannot write the record,
+  because it also runs at every clean shutdown.
+- **`resume`** is the manual path. An operator who has confirmed that the other machine was not
+  promoted runs it on the held machine, and it starts the target.
+- **The same question guards the operator's commands.** `resume` refuses while the peer answers as
+  leader. The promotion refuses while the old active machine's OpenBao still answers as leader.
+
+**What a reboot of the active machine costs.** With the peer answering, the machine takes the role
+back on its first reconcile pass, which runs one minute after boot. Its OpenBao accepts writes again
+16 to 26 seconds after it starts, and the apps start after that. The whole sequence is not measured
+yet. With no answer from the peer, the node stays down until an operator runs `resume`: S3 is down,
+the node's OpenBao has no leader, and token renewals fail on both machines. The tokens' 72 hours are
+the deadline, as they are for a promotion.
+
+### OpenBao is promoted first
+
+The peer's answer has to be true from the first step of a promotion. OpenBao's voter seat is
+therefore the point where the role changes hands, and both procedures promote OpenBao before
+Postgres. The reasons Appendix A gives for its order put the apps after Postgres: Piri's `init`
+reads the proof set from the database, and Ingot runs its migrations at start. Both still hold.
+
+**Unplanned failover, on B:**
+
+1. Fence A and read the power state back as off. A fence that stops a running A over SSH writes the
+   stand-down record on A.
+2. Remove B's permit, write `peers.json` and restart OpenBao. B answered as leader 0.35 seconds
+   after the restart.
+3. Promote Postgres.
+4. Start the target. The claim comes here because its disk check needs a primary's cluster.
+5. Claim the virtual IP, then start Piri and Ingot.
+
+**Planned switchover:**
+
+1. Check that B is A's synchronous standby and is streaming.
+2. Stop the apps on A.
+3. Move OpenBao leadership to B with promote, step-down and demote. A writes its permit, so A's own
+   disk now says that it gave up the role.
+4. Shut down Postgres on A and promote B once it has caught up. If B falls short, the script moves
+   OpenBao leadership back, removes A's permit and starts A's Postgres and apps again.
+5. Stop the target on A and start it on B.
+6. Move the virtual IP and start the apps on B.
+7. Restart A's Postgres as a standby of B.
+
+The promotion holds the deploy lock from its first step, so no reconcile pass runs in between. It
+must be safe to run again from any step. An unplanned promotion that stops between steps 2 and 4
+leaves B as OpenBao's voter without the role, and a reboot of B in that state keeps its OpenBao
+stopped.
+
+### Joining and rejoining OpenBao
+
+`join-openbao.sh` starts OpenBao on an empty store before the join, when no permit exists yet. The
+script opens the gate itself, after it has verified that the control volume is mounted and the store
+is empty. It records the join in a durable marker, so that a join that failed halfway can run again.
+The rejoin of the old active machine becomes a mode of the same script, which moves the old store
+aside and removes the permit. The runbook does both by hand today
+(`docs/runbook/add-machine-to-node.md`).
+
+### Local state of Ingot and Piri
+
+The machine that takes the role from the other one cleans its local state during the promotion,
+before the apps start. A machine that loses the role cleans nothing, because a hard reset gives it
+no chance to. `resume` cleans nothing either: the state on a machine that returns to its own role is
+current.
+
+- **Ingot: empty the data directory.** This is required. Ingot's recovery adopts the segment files
+  it finds on disk. Files from an earlier term are shipped again as duplicates. When the other
+  machine has since deleted a bucket and created one with the same name, the old bucket's catalog
+  blocks are shipped into the new bucket's space. An empty directory loses nothing: every catalog
+  block of an acknowledged write is in `ingot.catalog_journal`, written in the same transaction as
+  the bucket's root, and Ingot rebuilds the unshipped segments from it at start. The cache refills
+  from new writes only. The promotion deletes the directory's contents and keeps the directory,
+  which is a bind mount.
+- **Piri: delete five files by name.** They are `piri-config.toml`, `piri-init.stamp`,
+  `piri-init.failed`, `piri-config.toml.before-init` and `allow-new-proof-set`. The entrypoint then
+  runs `piri init --require-existing-proof-set`, which reads the proof set from the promoted
+  database. A leftover `allow-new-proof-set` beside a missing configuration would let init create a
+  second proof set. Everything else stays. That includes the keystore, which init fills again from
+  the wallet key in OpenBao, and on staging the blobs, which live in the same directory.
+
+### Limits
+
+- **A machine that never reboots.** A frozen or partitioned A keeps the role, and nothing here takes
+  it away. The fence is the only protection: B is promoted only after A's power state reads back as
+  off. A hardware watchdog on the active machine and the rule for a silent management controller are
+  follow-up work.
+- **A promotion without the fence.** The question to the peer is asked by a machine that boots. A
+  machine that is running never asks it.
+
+### Operating rules
+
+- **A reboot of the active machine is a short outage.** Switch over first when the reboot is
+  planned. Unattended OS updates ([sc-115](https://app.shortcut.com/filone/story/115)) must not
+  reboot the active machine by themselves.
+- **Never promote B because A is unreachable.** Promote after the fence has read back.
+- **Start the role only with `resume` or the promotion.** Never create a gate file, start the target
+  or start one of the role's containers by hand.
+- **Finish an interrupted promotion before the old active machine is powered on.**
+
+### Measurements for the runtime role
+
+**systemd 255 and Docker Engine 29.10.2** on Ubuntu 24.04 in a nested VM. The containers were
+started with `docker run` and a bind mount. Each case ran once, the soft reboot twice.
+
+| Question | Result |
+| --- | --- |
+| Soft reboot: `/run` and the target | Files under `/run` survive; the target is inactive |
+| Soft reboot: a tmpfs from `/etc/fstab`, mounted under `/var/lib` | Unmounted and mounted empty |
+| Clean shutdown | The unit's `ExecStop` finishes before Docker stops; a container it stopped stays down |
+| Containers that `ExecStop` did not stop | Docker restarts them at daemon start |
+| Hard reset | `ExecStop` does not run; Docker tries to start every container |
+| A container whose bind source is missing | One attempt at daemon start, exit 127, no retry within 3 minutes |
+| The bind source restored, then `systemctl restart docker` | The container starts, with the target inactive |
+| `restart: on-failure` | Restarts at daemon start after a non-zero exit, which Docker's kill at shutdown leaves |
+
+**The gate in its Compose form**, on Ubuntu 24.04 on an EC2 instance. Each case ran once.
+
+| Question | Result |
+| --- | --- |
+| A missing gate file with `create_host_path: false`, across a reboot and a hard reset | Refused at boot, not retried, no path created |
+| `docker start` and `docker compose up -d` by hand | Refused |
+| An active unit ordered after `docker.service`, through `systemctl restart docker` | Stays active; `ExecStop` does not run |
+| `up --remove-orphans` with a held service | Its container is left alone |
+
+**OpenBao 2.7.3**, two members with staging's configuration and transit auto-unseal, on one Docker
+host.
+
+| Question | Result |
+| --- | --- |
+| `docker stop` of the leader, 22 runs | 1.0 to 2.4 s, exit 0, also with the seal's OpenBao unreachable |
+| `docker stop` of the non-voter, 5 runs | 0.3 to 0.4 s, exit 0 |
+| `docker start` of the leader, 21 runs | Unsealed after 0.2 s, leader again after 15.8 to 26.5 s |
+| The non-voter after the leader returns | Follows it 0.3 s later with no action and stays a non-voter |
+| A token renewal sent to the non-voter | Forwarded while the leader is up; redirected to the leader's address, and failing, while it is down |
+| `sys/leader` of an unpromoted member on the peer link | `is_self: false` with the leader up, stopped for 75 s, and after the member's own restart |
+| The same after `peers.json` and a restart | `is_self: true` after 0.35 s |
+| A sealed or restarting member | Refuses the connection |
+| More than 2,800 samples through three restarts and the promotion | No unpromoted member answered as leader, and no promoted one as a follower |
+
+### Open points of the runtime role
+
+- **What an OpenBao that was never initialised writes into its Raft directory.** The emptiness test
+  of the join depends on it.
+- **Provisioning a new node with two machines.** `provision-platform.sh` starts OpenBao and Postgres
+  on empty stores, which the gates and the claim refuse. It needs a first-machine form of the claim.
+- **`postgres-init` on a standby.** It runs `ALTER ROLE`, which a read-only standby refuses, so it
+  has to leave the Compose project while the Postgres gate is open for a replica.
+- **Alerts.** "Appliance container is not running" would page for a held container on a machine that
+  ran it before (read from infra-central at a0e61f6). The rule has to skip a container whose gate is
+  closed on a machine without the role. The role also needs a metric, so that an alert can fire when
+  a node has no active machine, or two.
+- **The blob sync on staging.** The sync that [sc-1553](https://app.shortcut.com/filone/story/1553)
+  adds writes in one direction, so it is one more single-writer service that has to follow the
+  target.
+- **Ingot.** Staging runs one commit past the one read here. A sealed, unshipped segment that has
+  neither journal rows nor a file is retired with a warning, which can only affect segments sealed
+  before the journal existed. A query before the first promotion confirms that none exists.
+- **To confirm in the staging drill.** A fenced A that boots with B promoted stays held after a hard
+  reset, a clean reboot and a soft reboot. A rebooted A with B unpromoted takes the role back, and
+  the drill measures how long that takes. The gate directory's tmpfs, nested under `/run`, is empty
+  after a soft reboot. Postgres removes `standby.signal` at promotion.
