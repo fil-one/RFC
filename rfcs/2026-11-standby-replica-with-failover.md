@@ -366,10 +366,11 @@ Both phases fence a machine that stopped answering by powering it off through it
 controller. The design assumes that each machine's controller can be reached from the other machine,
 which is not yet verified on IST-1 (see [The management controller](#the-management-controller)).
 
-One question remains for the Phase 1 runbook: what to do when the controller does not answer, and
-how to keep a machine that was powered off from coming back as a second active machine. We list the
-options under [Fencing an unresponsive machine in Phase
-1](#fencing-an-unresponsive-machine-in-phase-1) and ask reviewers to weigh in.
+One question remains for the Phase 1 runbook: what to do when the controller does not answer. We
+list the options under [Fencing an unresponsive machine in Phase
+1](#fencing-an-unresponsive-machine-in-phase-1) and ask reviewers to weigh in. A machine that was
+powered off does not come back as a second active machine: it boots without the role, as [Appendix
+B](#appendix-b-claudes-proposal-for-the-runtime-role-in-phase-1) describes.
 
 ### Guarantees and targets
 
@@ -479,11 +480,13 @@ the returned machine is back in sync and its readiness check passes.
   while B was down has to run on B as well. A machine that was off for more than 72 hours needs a
   new unseal token from Central.
 - **The active machine, unplanned.** S3 is down until A returns or B takes over. An A that returns
-  before the promotion is still the primary: its containers start on boot, B streams again and no
-  write is lost. When the operator knows that A is rebooting, waiting can be shorter than the
-  failover. Once B is promoted, A must not come back as a second active machine. The operator
-  powered it off as part of the fence, and how it boots for the rebuild is part of the [open
-  question](#fencing-an-unresponsive-machine-in-phase-1).
+  before the promotion is still the primary. It boots without the role, asks B's OpenBao whether B
+  was promoted and takes the role back on its first reconcile pass (see [Asking the
+  peer](#asking-the-peer)). B streams again and no write is lost. If B does not answer, A stays
+  stopped until an operator runs `resume`. When the operator knows that A is rebooting, waiting can
+  be shorter than the failover. Once B is promoted, A must not come back as a second active machine.
+  The operator powered it off as part of the fence, and an A that is powered on later finds B
+  promoted and stays stopped until it is rebuilt.
 - **The active machine, planned.** The operator runs a [planned switchover](#planned-switchover) to
   B first, which loses no write. A returns as the standby, and the roles stay swapped.
 
@@ -675,7 +678,7 @@ B's OpenBao is a non-voter until a script promotes it.
 #### Ingot on the standby
 
 Ingot runs on the active machine and is stopped on the standby. What follows is read from Ingot at
-4f00840.
+4f00840, and its recovery at 3942598.
 
 - **What it keeps.** Its durable state is in Postgres and in the blobs Piri stores, and both survive
   the loss of A. Its data directory holds a cache and catalog segments, and nothing in it has to
@@ -684,18 +687,21 @@ Ingot runs on the active machine and is stopped on the standby. What follows is 
   renders from OpenBao. Ingot never writes its own configuration. Both machines render the same
   identity and hostname, so Central sees one Ingot.
 - **Its first start on B.** Ingot runs its migrations when it starts, so it starts only after
-  Postgres is promoted. With an empty data directory it rebuilds the unshipped part of its catalog
-  from the journal in Postgres, and the cache refills as objects are read. It picks up the
-  background tasks A had claimed once their 30-second leases lapse.
+  Postgres is promoted. The promotion empties its data directory first (see [Local state of Ingot
+  and Piri](#local-state-of-ingot-and-piri)). Ingot then rebuilds the unshipped part of its catalog
+  from the journal in Postgres. The cache starts empty and refills from new writes, so reads of
+  older objects go to Piri. Ingot picks up the background tasks A had claimed once their 30-second
+  leases lapse.
 - **Requests in flight.** A `PutObject` is acknowledged after Piri has the bytes and Postgres has
   committed, so an acknowledged object is on B. A request that got no answer may or may not have
   committed, and the client retries it. A multipart upload continues on B with the parts already
   acknowledged.
 - **OpenBao.** Ingot wraps object keys through the transit engine of the OpenBao on its own machine.
-  B's OpenBao serves that with no leader, so Ingot can run before OpenBao is promoted. The token it
-  uses is renewed by reconcile, which needs OpenBao promoted within the token's 72 hours.
-- **A catalog detail.** Ingot holds in memory which segments it may ship. After a rebuild it ships a
-  bucket's segments again at that bucket's next write.
+  The promotion makes B's OpenBao the leader before Ingot starts. Reconcile renews the token Ingot
+  uses.
+- **A catalog detail.** Ingot keeps its authority to ship a bucket's segments in memory and takes it
+  from the bucket's latest write. After any start it ships a bucket's waiting segments at that
+  bucket's next write.
 
 #### Piri on the standby
 
@@ -707,7 +713,9 @@ single Piri on the appliance host.
   on the site's S3-compatible storage, which both machines reach. Both survive the loss of A.
 - **What is local.** `piri-config.toml`, which `piri init` writes and the deploy does not render,
   and a keystore that init fills from the wallet key. B's data directory is empty until Piri first
-  starts there.
+  starts there. A machine that was active before still holds these files, and the promotion deletes
+  the configuration so that init runs again (see [Local state of Ingot and
+  Piri](#local-state-of-ingot-and-piri)).
 - **What the standby holds.** The image, pulled, an empty data directory, and the identity key,
   wallet key and storage credentials, which the deploy renders from OpenBao.
 - **Its first start on B.** The entrypoint runs `piri init` on the empty directory. Init finds the
@@ -782,8 +790,10 @@ Port 80 must be open between the two machines on the private link.
 
 #### Reconcile on a standby
 
-Reconcile needs one change. Today it starts every app container that is not running and creates any
-app database that is missing. On a standby it must do neither.
+Reconcile and the deploy scripts read the role at run time, as [Appendix
+B](#appendix-b-claudes-proposal-for-the-runtime-role-in-phase-1) describes. On a machine without the
+role, reconcile starts no app container and creates no app database. On a machine that held the role
+and rebooted, it asks the peer and takes the role back when the peer was not promoted.
 
 #### Unplanned failover
 
@@ -792,18 +802,25 @@ An operator runs these steps on B after deciding that A is lost.
 1. **Fence A.** The operator powers A off from B through A's management controller and reads back
    that the power is off. What to do when the controller does not answer is the [open
    question](#fencing-an-unresponsive-machine-in-phase-1).
-2. **Promote Postgres** on B, as described under [Promoting Postgres](#promoting-postgres).
-3. **Promote OpenBao** on B with `peers.json`.
-4. **Claim the virtual IP**, or merge the DNS change.
-5. **Start Piri, then Ingot.** The script first checks that the chain RPC and Central's registrar
-   answer, because Piri's first start on B runs `piri init`, which needs both.
-6. **Enable the single-writer timers** on B.
+2. **Promote OpenBao** on B with `peers.json`. From this step B's OpenBao answers as the leader,
+   which keeps an A that boots later from taking the role back (see [Asking the
+   peer](#asking-the-peer)).
+3. **Promote Postgres** on B, as described under [Promoting Postgres](#promoting-postgres).
+4. **Take the role** on B by starting `filone-active.target`. This opens the gate for the apps, and
+   the single-writer services run from their next timer.
+5. **Claim the virtual IP**, or merge the DNS change.
+6. **Start Piri, then Ingot.** The script first cleans the state B kept from an earlier term (see
+   [Local state of Ingot and Piri](#local-state-of-ingot-and-piri)). It then checks that the chain
+   RPC and Central's registrar answer, because Piri's first start on B runs `piri init`, which needs
+   both.
+
+The script holds the deploy lock from its first step and is safe to run again from any step.
 
 The fence command runs the packaged
 [`fence_ipmilan`](https://github.com/ClusterLabs/fence-agents/blob/v4.17.0/agents/ipmilan/fence_ipmilan.py)
 agent with its `off` action. The agent sends the power-off and reads the power state once a second
-until it says off. The command never powers A on again: in Phase 1 a machine that boots starts every
-container.
+until it says off. The command never powers A on again. An A that is powered on later boots without
+the role and stays stopped (see [A machine that boots](#a-machine-that-boots)).
 
 [Ingot on the standby](#ingot-on-the-standby) and [Piri on the standby](#piri-on-the-standby)
 describe what each does on its first start on B.
@@ -814,29 +831,33 @@ describe what each does on its first start on B.
    otherwise, because a clean shutdown [sends the remaining WAL only to standbys that are
    connected](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION).
 2. Stop Ingot and Piri on A, once Piri reports that a restart will not cost a proof.
-3. Shut down Postgres on A cleanly. The script promotes B only once B's received WAL position
+3. Move OpenBao leadership to B with promote, step-down and demote. A records that its store is a
+   non-voter, so A's own disk says that it gave up the role.
+4. Shut down Postgres on A cleanly. The script promotes B only once B's received WAL position
    (`pg_last_wal_receive_lsn`) has reached A's shutdown checkpoint, which `pg_controldata` reports
-   on A. If B falls short, the script starts A's Postgres and apps again and stops.
-4. Move OpenBao leadership with promote, step-down and demote.
-5. Move the virtual IP, or merge the DNS change.
-6. Start Piri and Ingot on B and enable the single-writer timers.
-7. Restart A's Postgres as a standby of B.
+   on A. If B falls short, the script moves OpenBao leadership back to A, starts A's Postgres and
+   apps again and stops.
+5. Release the role on A and take it on B.
+6. Move the virtual IP, or merge the DNS change.
+7. Start Piri and Ingot on B.
+8. Restart A's Postgres as a standby of B.
 
-We have not rehearsed this sequence. Step 7 in particular may need a rebuild of A's Postgres from B.
+We have not rehearsed this sequence. Step 8 in particular may need a rebuild of A's Postgres from B.
 
 #### Rejoining the old active machine
 
-Nothing fails back automatically. An operator rebuilds the old A as the standby:
+Nothing fails back automatically. A fenced A that is powered on again boots without the role. Its
+disk shows the role it lost, so it starts no Postgres, no OpenBao and no apps, and B's OpenBao
+answers its question as the leader (see [A machine that boots](#a-machine-that-boots)). An operator
+rebuilds it as the standby:
 
-1. Empty A's OpenBao Raft directory before its OpenBao starts. A then joins B as a non-voter.
+1. Move A's old OpenBao store aside and join B as a non-voter (see [Joining and rejoining
+   OpenBao](#joining-and-rejoining-openbao)).
 2. Rebuild A's Postgres from B and attach it as the synchronous standby.
-3. Leave Ingot, Piri and the single-writer timers stopped on A.
+
+Ingot and Piri stay stopped on A, which does not hold the role.
 
 A machine that was off for more than 72 hours also needs a new unseal token from Central.
-
-A fenced A is powered off, and a normal boot would start every service on its old state. How A boots
-for the rebuild without acting is part of the [open
-question](#fencing-an-unresponsive-machine-in-phase-1).
 
 ### Optional follow-up: the import service on IST-1
 
@@ -1187,8 +1208,8 @@ Four reasons shape the table.
 - **A fault that leaves Postgres running does not move Patroni.** Patroni fails over on a lost lease
   or a Postgres that will not start. A leader whose pool has stopped keeps the lease, and so does
   one whose kernel hangs in a way that leaves Patroni running. The panic settings turn those two
-  faults into a dead leader, which Patroni handles. They belong to Phase 2 only. In Phase 1 a
-  machine that reboots starts every container again, which is the fencing problem.
+  faults into a dead leader, which Patroni handles. They belong to Phase 2 only. In Phase 1 a panic
+  moves nothing: the machine reboots and takes the role back, because nobody promoted its peer.
 - **Software faults follow the role.** B runs the same images against the same data, so moving the
   role moves the fault.
 - **Hardware faults the machine survives page a person.** A predicted failure that then happens
@@ -1284,8 +1305,9 @@ of these times has been measured.
 
 #### infra-nodes changes
 
-- A machine role that reconcile and the deploy scripts read at runtime. A standby never starts Ingot
-  or Piri, never creates an app database and keeps the single-writer timers off.
+- The runtime role of [Appendix B](#appendix-b-claudes-proposal-for-the-runtime-role-in-phase-1):
+  the target, the claim, the gate files and the question to the peer. A machine without the role
+  never starts Ingot or Piri, never creates an app database and runs no single-writer service.
 - The promotion, switchover and rejoin scripts described above.
 - The standby keeps the Ingot and Piri images pulled.
 - Host scripts that write to OpenBao use client timeouts longer than 30 seconds. With A frozen and
@@ -1306,8 +1328,8 @@ of these times has been measured.
 - For Phase 2: the lockup panics, `kernel.panic` and `failmode=panic` on the data pool, and the OOM
   score protection for the postmaster and Patroni.
 - For Phase 2: the role agent with its fence step and its systemd unit, the role check in the deploy
-  scripts, the `ExecCondition` on the single-writer units, the Patroni image, and `restart: "no"`
-  for Ingot and Piri.
+  scripts and the `ExecCondition` on the single-writer units reading the role from Patroni, the
+  Patroni image, and `restart: "no"` for Ingot and Piri.
 - For Phase 2: the firewall rule, allowlist and credentials for Patroni's REST API (see [Patroni's
   REST API](#patronis-rest-api)).
 
@@ -1377,30 +1399,31 @@ in OpenBao](#certificates-stored-in-openbao)).
 #### Fencing an unresponsive machine in Phase 1
 
 The operator fences A by powering it off through its management controller (see [Unplanned
-failover](#unplanned-failover)). Two cases remain open.
+failover](#unplanned-failover)). One case remains open.
 
 - **The controller does not answer.** A machine that lost power takes its controller with it, and a
   controller that shares the host's network port is cut off together with the host. The operator
   then cannot tell a dead machine from one that lost its network, and promoting B next to a live A
   gives [two active machines](#hazards-of-two-active-machines).
-- **A boots again.** A boot starts every container, and reconcile restarts stopped containers every
-  5 minutes. A boots when an operator powers it on for the rebuild. It may also boot when power
-  returns after an outage, which depends on the controller's settings. A fenced A has to stay
-  inactive until an operator has rebuilt it as the standby.
 
-We discussed three options for these cases and have not chosen.
+An A that boots again after the promotion is covered. It boots without the role, B's OpenBao answers
+it as the leader, and it stays stopped until an operator has rebuilt it as the standby (see [A
+machine that boots](#a-machine-that-boots)). An A that never stops is not covered.
+
+We discussed three options for the silent controller and have not chosen.
 
 - **Promote B only after A is confirmed stopped.** The operator stops A over SSH, or the provider
-  confirms it is powered off. Nothing needs building. Downtime lasts as long as the provider takes,
-  and a stop over SSH must also disable the reconcile timer and survive a reboot.
-- **Each machine asks its peer.** A machine that finds a newer primary on the LAN stops its apps,
-  releases the virtual IP and stops Postgres. This covers an A that boots after the promotion. It
-  does not cover a LAN split in which A still reaches the bucket and the internet.
-- **Revoke A's unseal token at Central during the promotion.** An A that boots later stays sealed
-  and cannot start its apps. This does not stop an A that is still running, which keeps serving
-  until it restarts. Revoking needs Central's OpenBao root token today. A revoke-only action in
-  Central's provisioning Lambda would remove that need. Bringing A back needs a new token, which A
-  needs anyway after 72 hours off.
+  confirms it is powered off. Downtime lasts as long as the provider takes. A stop over SSH writes
+  the stand-down record, which keeps A from taking the role back after a reboot.
+- **A running machine asks its peer too.** The design asks only at boot. A running machine that
+  finds its peer promoted would stop its apps, release the virtual IP and stop Postgres. This covers
+  an A that kept running through a partition and then reconnects. It does not cover a LAN split in
+  which A still reaches the bucket and the internet.
+- **Revoke A's unseal token at Central during the promotion.** An A that boots later stays sealed,
+  which is a second barrier behind the gates. This does not stop an A that is still running, which
+  keeps serving until it restarts. Revoking needs Central's OpenBao root token today. A revoke-only
+  action in Central's provisioning Lambda would remove that need. Bringing A back needs a new token,
+  which A needs anyway after 72 hours off.
 
 The options combine. We have not tested whether a revoked token keeps a restarted A sealed, or what
 happens when an A that never stopped reconnects after a network split.
@@ -1510,19 +1533,6 @@ phases. An older base backup can then be replayed up to the hole and no further.
 - **Archive from both machines.** With `archive_mode = always` the standby uploads every segment it
   receives, and the archive has no hole. Every segment is uploaded twice, and the archive must
   accept the same file twice.
-
-#### State left on a machine that was active before
-
-A machine that returns to the active role after a spell as standby still holds Ingot's segments and
-cache and Piri's configuration from its earlier term. Ingot's recovery was written for a crash on
-one machine: it seeds a database row for any segment file the database does not know. We have not
-checked whether that is safe when the other machine has since rebuilt and shipped the same data.
-Emptying those directories when a machine loses the role would avoid the question.
-
-#### The runtime role in Phase 1
-
-In Phase 2 every script reads the role from Patroni at the moment it acts. Phase 1 has no Patroni,
-and we have not designed where reconcile and the deploy scripts read the role from.
 
 #### Multiple Piri instances
 
@@ -1762,12 +1772,9 @@ Phase 2 adds:
 
 ## Appendix B: Claude's proposal for the runtime role in Phase 1
 
-This appendix proposes how a machine in Phase 1 knows whether it holds the active role. It answers
-three open questions of Appendix A: [The runtime role in Phase 1](#the-runtime-role-in-phase-1), the
-machine that boots again under [Fencing an unresponsive machine in Phase
-1](#fencing-an-unresponsive-machine-in-phase-1), and [State left on a machine that was active
-before](#state-left-on-a-machine-that-was-active-before). It also replaces the order of steps under
-[Unplanned failover](#unplanned-failover) and [Planned switchover](#planned-switchover).
+This appendix proposes how a machine in Phase 1 knows whether it holds the active role, and what
+keeps a machine without the role from acting. The procedures under [Phase 1 in
+detail](#phase-1-in-detail) build on it.
 
 - **Every machine boots without the role.** The role is a systemd target that nothing starts at
   boot.
@@ -1879,35 +1886,22 @@ the deadline, as they are for a promotion.
 
 The peer's answer has to be true from the first step of a promotion. OpenBao's voter seat is
 therefore the point where the role changes hands, and both procedures promote OpenBao before
-Postgres. The reasons Appendix A gives for its order put the apps after Postgres: Piri's `init`
-reads the proof set from the database, and Ingot runs its migrations at start. Both still hold.
+Postgres (see [Unplanned failover](#unplanned-failover) and [Planned
+switchover](#planned-switchover)). Piri and Ingot still start after Postgres is promoted: Piri's
+`init` reads the proof set from the database, and Ingot runs its migrations at start.
 
-**Unplanned failover, on B:**
-
-1. Fence A and read the power state back as off. A fence that stops a running A over SSH writes the
-   stand-down record on A.
-2. Remove B's permit, write `peers.json` and restart OpenBao. B answered as leader 0.35 seconds
-   after the restart.
-3. Promote Postgres.
-4. Start the target. The claim comes here because its disk check needs a primary's cluster.
-5. Claim the virtual IP, then start Piri and Ingot.
-
-**Planned switchover:**
-
-1. Check that B is A's synchronous standby and is streaming.
-2. Stop the apps on A.
-3. Move OpenBao leadership to B with promote, step-down and demote. A writes its permit, so A's own
-   disk now says that it gave up the role.
-4. Shut down Postgres on A and promote B once it has caught up. If B falls short, the script moves
-   OpenBao leadership back, removes A's permit and starts A's Postgres and apps again.
-5. Stop the target on A and start it on B.
-6. Move the virtual IP and start the apps on B.
-7. Restart A's Postgres as a standby of B.
-
-The promotion holds the deploy lock from its first step, so no reconcile pass runs in between. It
-must be safe to run again from any step. An unplanned promotion that stops between steps 2 and 4
-leaves B as OpenBao's voter without the role, and a reboot of B in that state keeps its OpenBao
-stopped.
+- **The unplanned promotion** removes B's permit, writes `peers.json` and restarts OpenBao. B
+  answered as leader 0.35 seconds after the restart. A fence that stops a running A over SSH writes
+  the stand-down record on A first.
+- **The target starts after Postgres is promoted**, because the claim's disk check needs a primary's
+  cluster.
+- **The planned switchover** has A write its permit once OpenBao's leadership has moved. If the
+  Postgres step fails, the script moves the leadership back and removes A's permit.
+- **The deploy lock.** The promotion holds it from its first step, so no reconcile pass runs in
+  between.
+- **An interrupted promotion.** The script must be safe to run again from any step. An unplanned
+  promotion that stops after OpenBao's promotion and before the target starts leaves B as OpenBao's
+  voter without the role, and a reboot of B in that state keeps its OpenBao stopped.
 
 ### Joining and rejoining OpenBao
 
