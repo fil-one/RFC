@@ -1911,7 +1911,8 @@ gate itself. It first verifies that the control volume is mounted and that the s
 - **The test.** An empty directory is the wrong test. Every start of OpenBao writes `vault.db` and
   `raft/raft.db`, also on a store that was never initialised or joined, so a failed first attempt
   leaves files behind. The script searches both files for the key `core/seal-config` while OpenBao
-  is stopped.
+  is stopped. The search relies on OpenBao 2.7.3 storing key paths as plain bytes in those files, so
+  it has to be measured again before each OpenBao upgrade.
 - **A store without the key holds nothing.** The script moves it aside, then starts OpenBao and
   joins. Moving it aside also clears a join that was interrupted before the leader's data arrived,
   which no later join can complete on the same files.
