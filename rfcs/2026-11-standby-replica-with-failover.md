@@ -369,8 +369,8 @@ which is not yet verified on IST-1 (see [The management controller](#the-managem
 One question remains for the Phase 1 runbook: what to do when the controller does not answer. We
 list the options under [Fencing an unresponsive machine in Phase
 1](#fencing-an-unresponsive-machine-in-phase-1) and ask reviewers to weigh in. A machine that was
-powered off does not come back as a second active machine: it boots without the role, as [Appendix
-B](#appendix-b-claudes-proposal-for-the-runtime-role-in-phase-1) describes.
+powered off does not come back as a second active machine: it boots without the active role, as
+[Appendix B](#appendix-b-claudes-proposal-for-the-runtime-role-in-phase-1) describes.
 
 ### Guarantees and targets
 
@@ -480,13 +480,13 @@ the returned machine is back in sync and its readiness check passes.
   while B was down has to run on B as well. A machine that was off for more than 72 hours needs a
   new unseal token from Central.
 - **The active machine, unplanned.** S3 is down until A returns or B takes over. An A that returns
-  before the promotion is still the primary. It boots without the role, asks B's OpenBao whether B
-  was promoted and takes the role back on its first reconcile pass (see [Asking the
-  peer](#asking-the-peer)). B streams again and no write is lost. If B does not answer, A stays
-  stopped until B answers or an operator runs `resume`. When the operator knows that A is rebooting,
-  waiting can be shorter than the failover. Once B is promoted, A must not come back as a second
-  active machine. The operator powered it off as part of the fence, and an A that is powered on
-  later finds B promoted and stays stopped until it is rebuilt.
+  before the promotion is still the primary. It boots without the active role, asks B's OpenBao
+  whether B was promoted and takes the active role back on its first reconcile pass (see [Asking the
+  peer](#asking-the-peer)). B streams again and no write is lost. If B does not answer, A stays idle
+  until B answers or an operator runs `resume`. When the operator knows that A is rebooting, waiting
+  can be shorter than the failover. Once B is promoted, A must not come back as a second active
+  machine. The operator powered it off as part of the fence, and an A that is powered on later finds
+  B promoted and stays idle until it is rebuilt.
 - **The active machine, planned.** The operator runs a [planned switchover](#planned-switchover) to
   B first, which loses no write. A returns as the standby, and the roles stay swapped.
 
@@ -790,10 +790,10 @@ Port 80 must be open between the two machines on the private link.
 
 #### Reconcile on a standby
 
-Reconcile and the deploy scripts read the role at run time, as [Appendix
+Reconcile and the deploy scripts read the active role at run time, as [Appendix
 B](#appendix-b-claudes-proposal-for-the-runtime-role-in-phase-1) describes. On a machine without the
-role, reconcile starts no app container and creates no app database. On a machine that held the role
-and rebooted, it asks the peer and takes the role back when the peer was not promoted.
+active role, reconcile starts no app container and creates no app database. On a machine that was
+active and rebooted, it asks the peer and takes the active role back when the peer was not promoted.
 
 #### Unplanned failover
 
@@ -803,11 +803,11 @@ An operator runs these steps on B after deciding that A is lost.
    that the power is off. What to do when the controller does not answer is the [open
    question](#fencing-an-unresponsive-machine-in-phase-1).
 2. **Promote OpenBao** on B with `peers.json`. From this step B's OpenBao answers as the leader,
-   which keeps an A that boots later from taking the role back (see [Asking the
+   which keeps an A that boots later from taking the active role back (see [Asking the
    peer](#asking-the-peer)).
 3. **Promote Postgres** on B, as described under [Promoting Postgres](#promoting-postgres).
-4. **Take the role** on B by starting `filone-active.target`. This opens the gate for the apps, and
-   the single-writer services run from their next timer.
+4. **Take the active role** on B by starting `filone-active.target`. This opens the gate for the
+   apps, and the single-writer services run from their next timer.
 5. **Claim the virtual IP**, or merge the DNS change.
 6. **Start Piri, then Ingot.** The script first cleans the state B kept from an earlier term (see
    [Local state of Ingot and Piri](#local-state-of-ingot-and-piri)). It then checks that the chain
@@ -820,7 +820,7 @@ The fence command runs the packaged
 [`fence_ipmilan`](https://github.com/ClusterLabs/fence-agents/blob/v4.17.0/agents/ipmilan/fence_ipmilan.py)
 agent with its `off` action. The agent sends the power-off and reads the power state once a second
 until it says off. The command never powers A on again. An A that is powered on later boots without
-the role and stays stopped (see [A machine that boots](#a-machine-that-boots)).
+the active role and stays idle (see [A machine that boots](#a-machine-that-boots)).
 
 [Ingot on the standby](#ingot-on-the-standby) and [Piri on the standby](#piri-on-the-standby)
 describe what each does on its first start on B.
@@ -832,12 +832,12 @@ describe what each does on its first start on B.
    connected](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION).
 2. Stop Ingot and Piri on A, once Piri reports that a restart will not cost a proof.
 3. Move OpenBao leadership to B with promote, step-down and demote. A records that its store is a
-   non-voter, so A's own disk says that it gave up the role.
+   non-voter, so A's own disk says that it gave up the active role.
 4. Shut down Postgres on A cleanly. The script promotes B only once B's received WAL position
    (`pg_last_wal_receive_lsn`) has reached A's shutdown checkpoint, which `pg_controldata` reports
    on A. If B falls short, the script moves OpenBao leadership back to A, starts A's Postgres and
    apps again and stops.
-5. Release the role on A and take it on B.
+5. Release the active role on A and take it on B.
 6. Move the virtual IP, or merge the DNS change.
 7. Start Piri and Ingot on B.
 8. Restart A's Postgres as a standby of B.
@@ -846,16 +846,16 @@ We have not rehearsed this sequence. Step 8 in particular may need a rebuild of 
 
 #### Rejoining the old active machine
 
-Nothing fails back automatically. A fenced A that is powered on again boots without the role. Its
-disk shows the role it lost, so it starts no Postgres, no OpenBao and no apps, and B's OpenBao
-answers its question as the leader (see [A machine that boots](#a-machine-that-boots)). An operator
-rebuilds it as the standby:
+Nothing fails back automatically. A fenced A that is powered on again boots without the active role.
+Its disk shows that it was active, so it stays idle: it starts no Postgres, no OpenBao and no apps,
+and B's OpenBao answers its question as the leader (see [A machine that
+boots](#a-machine-that-boots)). An operator rebuilds it as the standby:
 
 1. Move A's old OpenBao store aside and join B as a non-voter (see [Joining and rejoining
    OpenBao](#joining-and-rejoining-openbao)).
 2. Rebuild A's Postgres from B and attach it as the synchronous standby.
 
-Ingot and Piri stay stopped on A, which does not hold the role.
+Ingot and Piri stay stopped on A, which does not have the active role.
 
 A machine that was off for more than 72 hours also needs a new unseal token from Central.
 
@@ -1306,8 +1306,8 @@ of these times has been measured.
 #### infra-nodes changes
 
 - The runtime role of [Appendix B](#appendix-b-claudes-proposal-for-the-runtime-role-in-phase-1):
-  the target, the claim, the gate files and the question to the peer. A machine without the role
-  never starts Ingot or Piri, never creates an app database and runs no single-writer service.
+  the target, the claim, the gate files and the question to the peer. A machine without the active
+  role never starts Ingot or Piri, never creates an app database and runs no single-writer service.
 - The promotion, switchover and rejoin scripts described above.
 - The standby keeps the Ingot and Piri images pulled.
 - Host scripts that write to OpenBao use client timeouts longer than 30 seconds. With A frozen and
@@ -1406,8 +1406,8 @@ failover](#unplanned-failover)). One case remains open.
   then cannot tell a dead machine from one that lost its network, and promoting B next to a live A
   gives [two active machines](#hazards-of-two-active-machines).
 
-An A that boots again after the promotion is covered. It boots without the role, B's OpenBao answers
-it as the leader, and it stays stopped until an operator has rebuilt it as the standby (see [A
+An A that boots again after the promotion is covered. It boots without the active role, B's OpenBao
+answers it as the leader, and it stays idle until an operator has rebuilt it as the standby (see [A
 machine that boots](#a-machine-that-boots)). An A that never stops is not covered.
 
 We discussed three options for the silent controller and have not chosen.
@@ -1772,35 +1772,42 @@ Phase 2 adds:
 
 ## Appendix B: Claude's proposal for the runtime role in Phase 1
 
-This appendix proposes how a machine in Phase 1 knows whether it holds the active role, and what
-keeps a machine without the role from acting. The procedures under [Phase 1 in
-detail](#phase-1-in-detail) build on it.
+This appendix proposes how a machine in Phase 1 knows whether it has the active role, and what keeps
+a machine without it from acting. The procedures under [Phase 1 in detail](#phase-1-in-detail) build
+on it.
 
-- **Every machine boots without the role.** The role is a systemd target that nothing starts at
+A node has one role to give, the active role, and a machine is in one of three states. The
+**active** machine has the active role and runs Postgres as the primary, OpenBao as the voter and
+the apps. A **standby** runs Postgres as a replica and OpenBao as a non-voter, and no apps. An
+**idle** machine runs no Postgres, no OpenBao and no apps, and waits for its peer's answer or for an
+operator.
+
+- **Every machine boots without the active role.** It is a systemd target that nothing starts at
   boot.
-- **Docker cannot start the role's containers on a machine without the role.** Each container needs
+- **Docker cannot start the active role's containers on a machine without it.** Each container needs
   a gate file on tmpfs, and Docker refuses the start while the file is missing.
-- **A machine that rebooted while active asks its peer.** It takes the role back by itself when the
-  peer's OpenBao says it was not promoted. With no answer it stays stopped until an operator acts.
+- **A machine that rebooted while active asks its peer.** It takes the active role back by itself
+  when the peer's OpenBao says it was not promoted. With no answer it stays idle until the peer
+  answers or an operator acts.
 - **OpenBao is promoted first.** The peer's answer is then true from the first step of a promotion.
 
 Nothing here is implemented. The code references are to infra-nodes at 3c315ec, Piri at cbaf632 and
 Ingot at 3942598.
 
-### The role is a systemd target
+### The active role is a systemd target
 
-`filone-active.target` is the role. No unit wants it and it has no `[Install]` section, so it is
-inactive after every boot and cannot be enabled. Three things start it: the promotion, the `resume`
-command on a machine that held the role before, and reconcile on such a machine once its peer has
-answered (see [Asking the peer](#asking-the-peer)).
+`filone-active.target` is the active role. No unit wants it and it has no `[Install]` section, so it
+is inactive after every boot and cannot be enabled. Three things start it: the promotion, the
+`resume` command on a machine that was active before, and reconcile on such a machine once its peer
+has answered (see [Asking the peer](#asking-the-peer)).
 
 - **The claim.** `filone-claim.service` is part of the target. Starting it runs the claim, which
   checks the machine's disk and opens the gates described below. Stopping it runs the release, which
-  closes the gates and stops the role's containers. The unit is ordered after `docker.service`
-  without requiring it, and it stayed active through a restart of Docker.
-- **The disk check.** The claim refuses unless the disk shows a machine that held the role or was
-  just promoted: a Postgres cluster without `standby.signal`, which rules out an empty directory,
-  and no non-voter permit for OpenBao.
+  closes the gates and stops the active role's containers. The unit is ordered after
+  `docker.service` without requiring it, and it stayed active through a restart of Docker.
+- **The disk check.** The claim refuses unless the disk shows a machine that was active or was just
+  promoted: a Postgres cluster without `standby.signal`, which rules out an empty directory, and no
+  non-voter permit for OpenBao.
 - **Readers.** Reconcile and the deploy scripts ask one function, `machine_is_active`. It is true on
   a node with a single machine, so those nodes behave as they do today. The single-writer timers
   stay enabled on both machines. Their services, the OpenBao snapshot and the Postgres base backup,
@@ -1815,11 +1822,11 @@ scripts run. Stopping the containers at release is therefore not enough: after a
 release never ran, and Docker tried to start all of them. `restart: on-failure` does not help,
 because a container that Docker killed at shutdown restarts at the next daemon start.
 
-- **The mechanism.** Each container of the role bind-mounts a gate file with `create_host_path:
-  false`. The files are `openbao`, `postgres` and `apps` in `/run/fil-one/gate`, and `apps` covers
-  Ingot, the Piris and the RAG apps. With the file missing, Docker makes one attempt at daemon
-  start, fails it and does not retry. `docker start` and `docker compose up` are refused the same
-  way.
+- **The mechanism.** Each container of the active role bind-mounts a gate file with
+  `create_host_path: false`. The files are `openbao`, `postgres` and `apps` in `/run/fil-one/gate`,
+  and `apps` covers Ingot, the Piris and the RAG apps. With the file missing, Docker makes one
+  attempt at daemon start, fails it and does not retry. `docker start` and `docker compose up` are
+  refused the same way.
 - **The directory** is a tmpfs of its own, mounted from `/etc/fstab`, so it is empty after every
   kind of reboot. A unit ordered before Docker also deletes every gate file at boot.
 - **Standby starts.** The same unit then opens the two gates a standby needs, each on evidence from
@@ -1828,12 +1835,12 @@ because a container that Docker killed at shutdown restarts at the next daemon s
   - OpenBao: a permit file on the control volume says that this store was read back as a non-voter.
     The join writes the permit after it has read `voter: false`, and every promotion removes it
     first. A missing permit, or an unmounted volume, keeps OpenBao stopped.
-- **The role.** The claim opens all three gates and starts OpenBao and Postgres. The release removes
-  each gate file before it stops the container, so nothing can start it again.
+- **The active role.** The claim opens all three gates and starts OpenBao and Postgres. The release
+  removes each gate file before it stops the container, so nothing can start it again.
 - **Reconcile.** A service whose gate is closed leaves the Compose project through an override file,
   the way `without-postgres.yml` works today. Reconcile and the deploys then skip it, and the pass
-  succeeds. Compose refuses a project in which every service is held, so reconcile skips the whole
-  apps project on a machine without the role.
+  succeeds. Compose refuses a project with no service left in it, so reconcile skips the whole apps
+  project on a machine without the active role.
 
 A node with a single machine gets no gate binds and no override files.
 
@@ -1842,19 +1849,23 @@ promote` on a running standby.
 
 ### A machine that boots
 
+No machine boots active. What the disk shows decides which gates open, and so whether the machine
+boots as a standby or idle. An idle machine runs no Postgres, no OpenBao and no apps, and its
+reconcile passes still succeed.
+
 | The disk shows | The peer | Gates opened at boot | The machine |
 | --- | --- | --- | --- |
 | `standby.signal` and the non-voter permit | Not asked | Postgres, OpenBao | Is a standby |
-| A primary's cluster and no permit | Runs as a standby | None | Takes the role back on its first reconcile pass, a minute after boot |
-| A primary's cluster and no permit | Rebooted at the same time | None | Takes the role back on the first pass after the peer's OpenBao has started and unsealed |
-| A primary's cluster and no permit | Was promoted while this machine was down | None | Stays held until it is rebuilt as the standby |
-| A primary's cluster and no permit | Is down or unreachable | None | Stays held and asks again on every pass, until the peer answers or an operator runs `resume` |
-| A primary's cluster and no permit | Is the old active machine, powered off or held since a failover | None | Stays held until an operator runs `resume` |
-| A primary's cluster, no permit and a stand-down record | Not asked | None | Stays held until `resume`, or until it is rebuilt as the standby |
-| An empty store or a missing volume | Not asked | None | Stays held until an operator acts |
+| A primary's cluster and no permit | Runs as a standby | None | Takes the active role back on its first reconcile pass, a minute after boot |
+| A primary's cluster and no permit | Rebooted at the same time | None | Takes the active role back on the first pass after the peer's OpenBao has started and unsealed |
+| A primary's cluster and no permit | Was promoted while this machine was down | None | Stays idle until it is rebuilt as the standby |
+| A primary's cluster and no permit | Is down or unreachable | None | Stays idle and asks again on every pass, until the peer answers or an operator runs `resume` |
+| A primary's cluster and no permit | Is the old active machine, powered off or idle since a failover | None | Stays idle until an operator runs `resume` |
+| A primary's cluster, no permit and a stand-down record | Not asked | None | Stays idle until `resume`, or until it is rebuilt as the standby |
+| An empty store or a missing volume | Not asked | None | Stays idle until an operator acts |
 
-A primary's cluster and no permit is the disk of a machine that held the role when it went down.
-The five rows for it name what its peer is doing. The machine cannot see that. It sees one of three
+A primary's cluster and no permit is the disk of a machine that was active when it went down. The
+five rows for it name what its peer is doing. The machine cannot see that. It sees one of three
 answers (see [Asking the peer](#asking-the-peer)): the first two rows answer `is_self: false`, the
 third `is_self: true`, and the last two nothing.
 
@@ -1867,44 +1878,44 @@ third `is_self: true`, and the last two nothing.
 - **The peer runs as a standby** also describes a promotion that has not reached OpenBao yet (see
   [Limits](#limits)).
 
-A held machine runs no Postgres, no OpenBao and no apps, and its reconcile passes still succeed.
-This is how a fenced A boots for its rebuild without acting.
+A fenced A that is powered on for its rebuild finds B promoted and boots idle.
 
 ### Asking the peer
 
-A held machine whose disk shows that it held the role asks the other machine's OpenBao whether that
+An idle machine whose disk shows that it was active asks the other machine's OpenBao whether that
 machine was promoted. It calls `sys/leader` on the peer link's TLS port, without a token, and
 verifies the pinned certificate. Reconcile repeats the question on every pass.
 
-| The peer answers | Meaning | The held machine |
+| The peer answers | Meaning | The idle machine |
 | --- | --- | --- |
 | `is_self: false` | Not promoted | Starts the target |
-| `is_self: true` | Promoted | Stays held |
-| Nothing | Down, sealed, restarting or unreachable | Stays held |
+| `is_self: true` | Promoted | Stays idle |
+| Nothing | Down, sealed, restarting or unreachable | Stays idle |
 
-- **Only `is_self` counts.** An unpromoted peer keeps naming the stopped machine in
+- **Only `is_self` counts.** An unpromoted peer keeps naming the machine that went down in
   `leader_address`, so the check ignores that field.
-- **The stand-down record.** An operator can take the role from a machine that keeps running, for
-  maintenance or as a fence over SSH where the machine cannot be powered off. That command writes a
-  durable record on the control volume before it stops the target. A machine with the record never
-  takes the role by itself. `resume` removes the record, and so does a later promotion of that
-  machine. The release cannot write the record, because it also runs at every clean shutdown.
+- **The stand-down record.** An operator can take the active role from a machine that keeps running,
+  for maintenance or as a fence over SSH where the machine cannot be powered off. That command
+  writes a durable record on the control volume before it stops the target. A machine with the
+  record never takes the active role by itself. `resume` removes the record, and so does a later
+  promotion of that machine. The release cannot write the record, because it also runs at every
+  clean shutdown.
 - **`resume`** is the manual path. An operator who has confirmed that the other machine was not
-  promoted runs it on the held machine, and it starts the target.
+  promoted runs it on the idle machine, and it starts the target.
 - **The same question guards the operator's commands.** `resume` refuses while the peer answers as
   leader. The promotion refuses while the old active machine's OpenBao still answers as leader.
 
-**What a reboot of the active machine costs.** With the peer answering, the machine takes the role
-back on its first reconcile pass, which runs one minute after boot. Its OpenBao accepts writes again
-16 to 26 seconds after it starts, and the apps start after that. The whole sequence is not measured
-yet. With no answer from the peer, the node stays down until the peer answers or an operator runs
-`resume`: S3 is down, the node's OpenBao has no leader, and token renewals fail on both machines.
-The tokens' 72 hours are the deadline, as they are for a promotion.
+**What a reboot of the active machine costs.** With the peer answering, the machine takes the active
+role back on its first reconcile pass, which runs one minute after boot. Its OpenBao accepts writes
+again 16 to 26 seconds after it starts, and the apps start after that. The whole sequence is not
+measured yet. With no answer from the peer, the node stays down until the peer answers or an
+operator runs `resume`: S3 is down, the node's OpenBao has no leader, and token renewals fail on
+both machines. The tokens' 72 hours are the deadline, as they are for a promotion.
 
 ### OpenBao is promoted first
 
 The peer's answer has to be true from the first step of a promotion. OpenBao's voter seat is
-therefore the point where the role changes hands, and both procedures promote OpenBao before
+therefore the point where the active role changes hands, and both procedures promote OpenBao before
 Postgres (see [Unplanned failover](#unplanned-failover) and [Planned
 switchover](#planned-switchover)). Piri and Ingot still start after Postgres is promoted: Piri's
 `init` reads the proof set from the database, and Ingot runs its migrations at start.
@@ -1920,7 +1931,7 @@ switchover](#planned-switchover)). Piri and Ingot still start after Postgres is 
   between.
 - **An interrupted promotion.** The script must be safe to run again from any step. An unplanned
   promotion that stops after OpenBao's promotion and before the target starts leaves B as OpenBao's
-  voter without the role, and a reboot of B in that state keeps its OpenBao stopped.
+  voter without the active role, and a reboot of B in that state keeps its OpenBao stopped.
 
 ### Joining and rejoining OpenBao
 
@@ -1946,10 +1957,10 @@ gate itself. It first verifies that the control volume is mounted and that the s
 
 ### Local state of Ingot and Piri
 
-The machine that takes the role from the other one cleans its local state during the promotion,
-before the apps start. A machine that loses the role cleans nothing, because a hard reset gives it
-no chance to. `resume` cleans nothing either: the state on a machine that returns to its own role is
-current.
+The machine that takes the active role from the other one cleans its local state during the
+promotion, before the apps start. A machine that loses the active role cleans nothing, because a
+hard reset gives it no chance to. `resume` cleans nothing either: the state on a machine that was
+active last is current.
 
 - **Ingot: empty the data directory.** This is required. Ingot's recovery adopts the segment files
   it finds on disk. Files from an earlier term are shipped again as duplicates. When the other
@@ -1969,23 +1980,23 @@ current.
 
 ### Limits
 
-- **A machine that never reboots.** A frozen or partitioned A keeps the role, and nothing here takes
-  it away. The fence is the only protection: B is promoted only after A's power state reads back as
-  off. A hardware watchdog on the active machine and the rule for a silent management controller are
-  follow-up work.
+- **A machine that never reboots.** A frozen or partitioned A keeps the active role, and nothing
+  here takes it away. The fence is the only protection: B is promoted only after A's power state
+  reads back as off. A hardware watchdog on the active machine and the rule for a silent management
+  controller are follow-up work.
 - **A promotion without the fence.** The question to the peer is asked by a machine that boots. A
   machine that is running never asks it.
 - **An A that boots during the promotion.** Between the fence and B's `peers.json`, B still answers
-  `is_self: false`. An A that is powered on in that window takes the role back, and B's guard can
-  pass in the 16 to 26 seconds before A's OpenBao leads again. The window is short, because the
+  `is_self: false`. An A that is powered on in that window takes the active role back, and B's guard
+  can pass in the 16 to 26 seconds before A's OpenBao leads again. The window is short, because the
   promotion of OpenBao follows the fence at once and A's first reconcile pass runs a minute after
   its boot. Nothing closes it.
 - **Both machines down after a failover.** A pair in its normal state is designed to recover by
   itself: the standby boots as a standby and answers once its OpenBao has unsealed. That case is not
   measured. After a failover and before the rebuild, both disks show a primary's cluster and no
-  permit. Neither machine starts OpenBao, neither answers the other, and both stay held until an
+  permit. Neither machine starts OpenBao, neither answers the other, and both stay idle until an
   operator runs `resume` on one of them. `resume` is not refused on the old active machine, and it
-  would start the apps on the old database. The operator has to pick the machine that held the role
+  would start the apps on the old database. The operator has to pick the machine that was active
   last. Postgres's timeline tells the two apart, and whether `resume` should compare it is open.
 
 ### Operating rules
@@ -1994,10 +2005,10 @@ current.
   planned. Unattended OS updates ([sc-115](https://app.shortcut.com/filone/story/115)) must not
   reboot the active machine by themselves.
 - **Never promote B because A is unreachable.** Promote after the fence has read back.
-- **Start the role only with `resume` or the promotion.** Never create a gate file, start the target
-  or start one of the role's containers by hand.
+- **Start the active role only with `resume` or the promotion.** Never create a gate file, start the
+  target or start one of the active role's containers by hand.
 - **Finish an interrupted promotion before the old active machine is powered on.**
-- **When both machines stay held after an outage, run `resume` on the machine that held the role
+- **When both machines stay idle after an outage, run `resume` on the machine that was active
   last.**
 
 ### Measurements for the runtime role
@@ -2023,7 +2034,7 @@ started with `docker run` and a bind mount. Each case ran once.
 | A missing gate file with `create_host_path: false`, across a reboot and a hard reset | Refused at boot, not retried, no path created |
 | `docker start` and `docker compose up -d` by hand | Refused |
 | An active unit ordered after `docker.service`, through `systemctl restart docker` | Stays active; `ExecStop` does not run |
-| `up --remove-orphans` with a held service | Its container is left alone |
+| `up --remove-orphans` with a service that an override file leaves out | Its container is left alone |
 
 **OpenBao 2.7.3**, two members with staging's configuration and transit auto-unseal, on one Docker
 host.
@@ -2059,18 +2070,18 @@ host.
   on empty stores, which the gates and the claim refuse. It needs a first-machine form of the claim.
 - **`postgres-init` on a standby.** It runs `ALTER ROLE`, which a read-only standby refuses, so it
   has to leave the Compose project while the Postgres gate is open for a replica.
-- **Alerts.** "Appliance container is not running" would page for a held container on a machine that
-  ran it before (read from infra-central at a0e61f6). The rule has to skip a container whose gate is
-  closed on a machine without the role. The role also needs a metric, so that an alert can fire when
-  a node has no active machine, or two.
+- **Alerts.** "Appliance container is not running" would page for a container whose gate is closed,
+  on a machine that ran it before (read from infra-central at a0e61f6). The rule has to skip such a
+  container on a machine without the active role. The active role also needs a metric, so that an
+  alert can fire when a node has no active machine, or two.
 - **The blob sync on staging.** The sync that [sc-1553](https://app.shortcut.com/filone/story/1553)
   adds writes in one direction, so it is one more single-writer service that has to follow the
   target.
 - **Ingot.** Staging runs one commit past the one read here. A sealed, unshipped segment that has
   neither journal rows nor a file is retired with a warning, which can only affect segments sealed
   before the journal existed. A query before the first promotion confirms that none exists.
-- **To confirm in the staging drill.** A fenced A that boots with B promoted stays held after a hard
-  reset, a clean reboot and a soft reboot. A rebooted A with B unpromoted takes the role back, and
-  the drill measures how long that takes. The same holds after both machines boot together. The gate
-  directory's tmpfs, nested under `/run`, is empty after a soft reboot. Postgres removes
-  `standby.signal` at promotion.
+- **To confirm in the staging drill.** A fenced A that boots with B promoted stays idle after a hard
+  reset, a clean reboot and a soft reboot. A rebooted A with B unpromoted takes the active role
+  back, and the drill measures how long that takes. The same holds after both machines boot
+  together. The gate directory's tmpfs, nested under `/run`, is empty after a soft reboot. Postgres
+  removes `standby.signal` at promotion.
