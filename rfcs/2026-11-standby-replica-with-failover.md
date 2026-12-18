@@ -483,10 +483,10 @@ the returned machine is back in sync and its readiness check passes.
   before the promotion is still the primary. It boots without the role, asks B's OpenBao whether B
   was promoted and takes the role back on its first reconcile pass (see [Asking the
   peer](#asking-the-peer)). B streams again and no write is lost. If B does not answer, A stays
-  stopped until an operator runs `resume`. When the operator knows that A is rebooting, waiting can
-  be shorter than the failover. Once B is promoted, A must not come back as a second active machine.
-  The operator powered it off as part of the fence, and an A that is powered on later finds B
-  promoted and stays stopped until it is rebuilt.
+  stopped until B answers or an operator runs `resume`. When the operator knows that A is rebooting,
+  waiting can be shorter than the failover. Once B is promoted, A must not come back as a second
+  active machine. The operator powered it off as part of the fence, and an A that is powered on
+  later finds B promoted and stays stopped until it is rebuilt.
 - **The active machine, planned.** The operator runs a [planned switchover](#planned-switchover) to
   B first, which loses no write. A returns as the standby, and the roles stay swapped.
 
@@ -1842,11 +1842,30 @@ promote` on a running standby.
 
 ### A machine that boots
 
-| The disk shows | Gates opened at boot | The machine is |
-| --- | --- | --- |
-| `standby.signal` and the non-voter permit | Postgres, OpenBao | a standby |
-| A primary's cluster and no permit | none | held, and asks its peer unless it has a stand-down record |
-| An empty store or a missing volume | none | held until an operator acts |
+| The disk shows | The peer | Gates opened at boot | The machine |
+| --- | --- | --- | --- |
+| `standby.signal` and the non-voter permit | Not asked | Postgres, OpenBao | Is a standby |
+| A primary's cluster and no permit | Runs as a standby | None | Takes the role back on its first reconcile pass, a minute after boot |
+| A primary's cluster and no permit | Rebooted at the same time | None | Takes the role back on the first pass after the peer's OpenBao has started and unsealed |
+| A primary's cluster and no permit | Was promoted while this machine was down | None | Stays held until it is rebuilt as the standby |
+| A primary's cluster and no permit | Is down or unreachable | None | Stays held and asks again on every pass, until the peer answers or an operator runs `resume` |
+| A primary's cluster and no permit | Is the old active machine, powered off or held since a failover | None | Stays held until an operator runs `resume` |
+| A primary's cluster, no permit and a stand-down record | Not asked | None | Stays held until `resume`, or until it is rebuilt as the standby |
+| An empty store or a missing volume | Not asked | None | Stays held until an operator acts |
+
+A primary's cluster and no permit is the disk of a machine that held the role when it went down.
+The five rows for it name what its peer is doing. The machine cannot see that. It sees one of three
+answers (see [Asking the peer](#asking-the-peer)): the first two rows answer `is_self: false`, the
+third `is_self: true`, and the last two nothing.
+
+- **The peer rebooted at the same time.** A power loss takes both machines down. The standby boots
+  as a standby, and its OpenBao has to start and unseal before it answers. In the rig, a non-voter
+  whose container was restarted while the leader was stopped answered `is_self: false` again a
+  second later. A boot of both machines is not measured.
+- **The peer is the old active machine.** Between a failover and the rejoin, the node has no standby
+  that could answer. A reboot of the active machine in that time always needs `resume`.
+- **The peer runs as a standby** also describes a promotion that has not reached OpenBao yet (see
+  [Limits](#limits)).
 
 A held machine runs no Postgres, no OpenBao and no apps, and its reconcile passes still succeed.
 This is how a fenced A boots for its rebuild without acting.
@@ -1878,9 +1897,9 @@ verifies the pinned certificate. Reconcile repeats the question on every pass.
 **What a reboot of the active machine costs.** With the peer answering, the machine takes the role
 back on its first reconcile pass, which runs one minute after boot. Its OpenBao accepts writes again
 16 to 26 seconds after it starts, and the apps start after that. The whole sequence is not measured
-yet. With no answer from the peer, the node stays down until an operator runs `resume`: S3 is down,
-the node's OpenBao has no leader, and token renewals fail on both machines. The tokens' 72 hours are
-the deadline, as they are for a promotion.
+yet. With no answer from the peer, the node stays down until the peer answers or an operator runs
+`resume`: S3 is down, the node's OpenBao has no leader, and token renewals fail on both machines.
+The tokens' 72 hours are the deadline, as they are for a promotion.
 
 ### OpenBao is promoted first
 
@@ -1961,11 +1980,13 @@ current.
   pass in the 16 to 26 seconds before A's OpenBao leads again. The window is short, because the
   promotion of OpenBao follows the fence at once and A's first reconcile pass runs a minute after
   its boot. Nothing closes it.
-- **Both machines down.** Neither answers the other, so both stay held and an operator runs `resume`
-  on one of them. After a failover and before the rebuild, the old active machine still shows a
-  primary's cluster and no permit. With its peer down, `resume` is not refused there, and it would
-  start the apps on the old database. The operator has to pick the machine that held the role last.
-  Postgres's timeline tells the two apart, and whether `resume` should compare it is open.
+- **Both machines down after a failover.** A pair in its normal state is designed to recover by
+  itself: the standby boots as a standby and answers once its OpenBao has unsealed. That case is not
+  measured. After a failover and before the rebuild, both disks show a primary's cluster and no
+  permit. Neither machine starts OpenBao, neither answers the other, and both stay held until an
+  operator runs `resume` on one of them. `resume` is not refused on the old active machine, and it
+  would start the apps on the old database. The operator has to pick the machine that held the role
+  last. Postgres's timeline tells the two apart, and whether `resume` should compare it is open.
 
 ### Operating rules
 
@@ -1976,7 +1997,8 @@ current.
 - **Start the role only with `resume` or the promotion.** Never create a gate file, start the target
   or start one of the role's containers by hand.
 - **Finish an interrupted promotion before the old active machine is powered on.**
-- **After both machines were down, run `resume` on the machine that held the role last.**
+- **When both machines stay held after an outage, run `resume` on the machine that held the role
+  last.**
 
 ### Measurements for the runtime role
 
@@ -2049,5 +2071,6 @@ host.
   before the journal existed. A query before the first promotion confirms that none exists.
 - **To confirm in the staging drill.** A fenced A that boots with B promoted stays held after a hard
   reset, a clean reboot and a soft reboot. A rebooted A with B unpromoted takes the role back, and
-  the drill measures how long that takes. The gate directory's tmpfs, nested under `/run`, is empty
-  after a soft reboot. Postgres removes `standby.signal` at promotion.
+  the drill measures how long that takes. The same holds after both machines boot together. The gate
+  directory's tmpfs, nested under `/run`, is empty after a soft reboot. Postgres removes
+  `standby.signal` at promotion.
