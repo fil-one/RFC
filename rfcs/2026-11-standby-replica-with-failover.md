@@ -1780,7 +1780,8 @@ A node has one role to give, the active role, and a machine is in one of three s
 **active** machine has the active role and runs Postgres as the primary, OpenBao as the voter and
 the apps. A **standby** runs Postgres as a replica and OpenBao as a non-voter, and no apps. An
 **idle** machine runs no Postgres, no OpenBao and no apps, and waits for its peer's answer or for an
-operator.
+operator. A procedure that stops halfway can leave a machine between two states until it runs again
+(see [A machine that boots](#a-machine-that-boots)).
 
 - **Every machine boots without the active role.** It is a systemd target that nothing starts at
   boot.
@@ -1849,9 +1850,9 @@ promote` on a running standby.
 
 ### A machine that boots
 
-No machine boots active. What the disk shows decides which gates open, and so whether the machine
-boots as a standby or idle. An idle machine runs no Postgres, no OpenBao and no apps, and its
-reconcile passes still succeed.
+No machine boots active. What the disk shows decides which gates open. A machine boots as a
+standby, idle, or with one half of a standby after a procedure that stopped halfway. An idle machine
+runs no Postgres, no OpenBao and no apps, and its reconcile passes still succeed.
 
 | The disk shows | The peer | Gates opened at boot | The machine |
 | --- | --- | --- | --- |
@@ -1862,6 +1863,8 @@ reconcile passes still succeed.
 | A primary's cluster and no permit | Is down or unreachable | None | Stays idle and asks again on every pass, until the peer answers or an operator runs `resume` |
 | A primary's cluster and no permit | Is the old active machine, powered off or idle since a failover | None | Stays idle until an operator runs `resume` |
 | A primary's cluster, no permit and a stand-down record | Not asked | None | Stays idle until `resume`, or until it is rebuilt as the standby |
+| `standby.signal` and no permit | Not asked | Postgres | Runs Postgres as a replica and no OpenBao, until the interrupted promotion runs again |
+| A primary's cluster and the permit | Not asked | OpenBao | Runs OpenBao as a non-voter and no Postgres, until the interrupted switchover or rejoin runs again |
 | An empty store or a missing volume | Not asked | None | Stays idle until an operator acts |
 
 A primary's cluster and no permit is the disk of a machine that was active when it went down. The
@@ -1879,6 +1882,16 @@ third `is_self: true`, and the last two nothing.
   [Limits](#limits)).
 
 A fenced A that is powered on for its rebuild finds B promoted and boots idle.
+
+Two more disks come from a procedure that stopped halfway. Such a machine runs one half of a
+standby. It does not ask its peer and never takes the active role by itself.
+
+- **`standby.signal` and no permit** is B in a promotion that stopped between OpenBao and Postgres.
+  The promotion removed the permit, and B's cluster is still a replica. B's OpenBao stays stopped
+  after a reboot, so it gives no answer to A.
+- **A primary's cluster and the permit** is A between two steps of a procedure. In a planned
+  switchover that is from the move of OpenBao's leadership until A's Postgres restarts as a standby
+  of B. In the rejoin it is from the OpenBao join until Postgres is rebuilt.
 
 ### Asking the peer
 
