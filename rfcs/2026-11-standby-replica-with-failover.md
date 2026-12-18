@@ -794,6 +794,7 @@ Reconcile and the deploy scripts read the active role at run time, as [Appendix
 B](#appendix-b-claudes-proposal-for-the-runtime-role-in-phase-1) describes. On a machine without the
 active role, reconcile starts no app container and creates no app database. On a machine that was
 active and rebooted, it asks the peer and takes the active role back when the peer was not promoted.
+It does the same on a B whose promotion stopped after Postgres was promoted.
 
 #### Unplanned failover
 
@@ -840,8 +841,10 @@ describe what each does on its first start on B.
    non-voter (see [Gate files](#gate-files)).
 5. Promote Postgres on B, after cleaning the state B kept from an earlier term. The script promotes
    B only once B's received WAL position (`pg_last_wal_receive_lsn`) has reached A's shutdown
-   checkpoint, which `pg_controldata` reports on A. If B falls short, the script moves OpenBao
-   leadership back to A, takes the active role on A again and stops.
+   checkpoint, which `pg_controldata` reports on A. If B falls short, the script rolls back: it
+   moves OpenBao leadership back to A, takes the active role on A again and stops. It rolls back
+   only while B's cluster still holds `standby.signal`. Once Postgres has removed that file, the
+   script only goes forward.
 6. Take the active role on B.
 7. Move the virtual IP, or merge the DNS change.
 8. Start Piri and Ingot on B.
@@ -1810,8 +1813,9 @@ Ingot at 3942598.
 
 `filone-active.target` is the active role. No unit wants it and it has no `[Install]` section, so it
 is inactive after every boot and cannot be enabled. Three things start it: the promotion, the
-`resume` command on a machine that was active before, and reconcile on such a machine once its peer
-has answered (see [Asking the peer](#asking-the-peer)).
+`resume` command, and reconcile once the peer has answered (see [Asking the
+peer](#asking-the-peer)). The last two need a disk that passes the claim's check below. That is the
+disk of a machine that was active before, or of one whose promotion got as far as Postgres.
 
 - **The claim.** `filone-claim.service` is part of the target. Starting it runs the claim, which
   checks the machine's disk and opens the gates described below. Stopping it runs the release, which
@@ -1959,9 +1963,10 @@ switchover](#planned-switchover)). Piri and Ingot still start after Postgres is 
   cluster.
 - **The planned switchover** has A write its permit once OpenBao's leadership has moved, and
   releases the active role on A before it promotes B's Postgres. From the release on, A cannot act:
-  its target is inactive, and the claim refuses on a disk with the permit. If the Postgres step
-  fails, the script moves the leadership back, removes A's permit, writes B's again and starts the
-  target on A.
+  its target is inactive, and the claim refuses on a disk with the permit. If B has not caught up,
+  the script rolls back: it moves the leadership back, removes A's permit, writes B's again and
+  starts the target on A. The rollback runs only while B's cluster still holds `standby.signal`. A
+  promotion of Postgres that took effect, also one whose command timed out, is never rolled back.
 - **The deploy lock.** The promotion holds it from its first step, so no reconcile pass runs while
   the script runs. The lock ends with the script. What protects a promotion that died is on the two
   disks.
@@ -1972,10 +1977,14 @@ switchover](#planned-switchover)). Piri and Ingot still start after Postgres is 
   - After B's Postgres is promoted, B has the disk of a machine that was active. In a planned
     switchover A's non-voter answers `is_self: false`, and B takes the active role on its next
     reconcile pass. In an unplanned failover A is off, and B waits for the script or for `resume`.
-  - B taking the active role in that state is safe. B is OpenBao's voter and Postgres's primary by
-    then, and its local state is clean, because the promotion cleans it before it promotes Postgres.
-  - The script still has to run again, because the virtual IP has not moved. A reboot in between
-    follows [A machine that boots](#a-machine-that-boots).
+  - B is the only machine that can take the active role in that state. It is OpenBao's voter and
+    Postgres's primary by then, and its local state is clean, because the promotion cleans it before
+    it promotes Postgres. Reconcile starts the apps without two things the script does: the check
+    that the chain RPC and Central's registrar answer, and the start of Piri before Ingot. This path
+    is designed and not measured.
+  - The script still has to run again, because the virtual IP has not moved. It skips the cleanup on
+    that run, because the apps may be running. A reboot in between follows [A machine that
+    boots](#a-machine-that-boots).
 
 ### Joining and rejoining OpenBao
 
@@ -2003,9 +2012,10 @@ gate itself. It first verifies that the control volume is mounted and that the s
 
 The machine that takes the active role from the other one cleans its local state during the
 promotion, before it promotes Postgres. From that step its disk allows the claim, so reconcile can
-start the target and the apps after a script that died. A machine that loses the active role cleans
-nothing, because a hard reset gives it no chance to. `resume` cleans nothing either: the state on a
-machine that was active last is current.
+start the target and the apps after a script that died. The cleanup therefore runs only while the
+cluster still holds `standby.signal`, and a second run of the script skips it. A machine that loses
+the active role cleans nothing, because a hard reset gives it no chance to. `resume` cleans nothing
+either: the state on a machine that was active last is current.
 
 - **Ingot: empty the data directory.** This is required. Ingot's recovery adopts the segment files
   it finds on disk. Files from an earlier term are shipped again as duplicates. When the other
